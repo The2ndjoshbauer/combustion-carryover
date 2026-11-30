@@ -144,6 +144,27 @@ class DetailsViewModel (
         return if (slope < -0.003) -1.0 / slope else null
     }
 
+    private fun selectBestAxialProfile(rawVals: List<Double>, coreIdx: Int, surfIdx: Int, coreC: Double): Pair<DoubleArray, Double> {
+        val handleProfile = if (coreIdx < surfIdx && surfIdx in 0..7) {
+            DoubleArray(surfIdx - coreIdx + 1) { i -> rawVals.getOrElse(coreIdx + i) { coreC } }
+        } else null
+        val tipProfile = if (coreIdx > 0) {
+            DoubleArray(coreIdx + 1) { i -> rawVals.getOrElse(coreIdx - i) { coreC } }
+        } else null
+
+        val handleMax = handleProfile?.maxOrNull() ?: Double.NEGATIVE_INFINITY
+        val tipMax = tipProfile?.maxOrNull() ?: Double.NEGATIVE_INFINITY
+
+        return when {
+            handleProfile != null && handleMax >= tipMax ->
+                handleProfile to max(0.012, (handleProfile.size - 1) * CarryoverPredictor.SENSOR_SPACING_METERS)
+            tipProfile != null ->
+                tipProfile to max(0.012, (tipProfile.size - 1) * CarryoverPredictor.SENSOR_SPACING_METERS)
+            else ->
+                doubleArrayOf(coreC, coreC) to 0.012
+        }
+    }
+
     fun getShareData(): Pair<String, String> {
         val appVersionName = "${BuildConfig.APPLICATION_ID} ${BuildConfig.VERSION_NAME} ${BuildConfig.BUILD_TYPE}"
         val probe = deviceManager.probe(probeState.serialNumber)
@@ -219,11 +240,10 @@ class DetailsViewModel (
             var prevCoreC: Double? = null
             var prevAmbC: Double? = null
             var dCoreEma = 0.0
-            var heatOnsetMs: Long? = null
-            var heatOnsetCoreC: Double? = null
-            var tLagSec: Double? = null
+            var recentCookingAmbC = 23.0
             var inRest = false
             var negAmbStreak = 0
+            var steadyHotStreak = 0
             var restStartMs = 0L
             var peakInRest = 0.0
             var coolStreak = 0
@@ -238,7 +258,7 @@ class DetailsViewModel (
                 val rawVals = dataPoint.temperatures.values
 
                 val coreIdx = dataPoint.virtualCoreSensor.ordinal.coerceIn(0, 6)
-                val surfIdx = (dataPoint.virtualSurfaceSensor.ordinal + 3).coerceIn(coreIdx + 1, 7)
+                val surfIdx = (dataPoint.virtualSurfaceSensor.ordinal + 3).coerceIn(0, 7)
                 val coreTempC = dataPoint.virtualCoreTemperature
                 val surfTempC = dataPoint.virtualSurfaceTemperature
                 val ambTempC = dataPoint.virtualAmbientTemperature
@@ -246,13 +266,14 @@ class DetailsViewModel (
                 val dCoreRaw = prevCoreC?.let { (coreTempC - it) / dtSec } ?: 0.0
                 val dAmbRaw = prevAmbC?.let { (ambTempC - it) / dtSec } ?: 0.0
                 dCoreEma = if (prevCoreC == null) 0.0 else 0.40 * dCoreRaw + 0.60 * dCoreEma
-
-                if (heatOnsetMs == null && ambTempC > 28.0 && dAmbRaw > 0.12) {
-                    heatOnsetMs = timestamp
-                    heatOnsetCoreC = coreTempC
+                if (!inRest) {
+                    recentCookingAmbC = if (prevAmbC == null) ambTempC else 0.25 * ambTempC + 0.75 * recentCookingAmbC
                 }
-                if (heatOnsetMs != null && heatOnsetCoreC != null && tLagSec == null && coreTempC >= heatOnsetCoreC!! + 1.0) {
-                    tLagSec = ((timestamp - heatOnsetMs!!) / 1000.0).coerceIn(20.0, 900.0)
+
+                var maxIntC = coreTempC
+                for (k in 0..6) {
+                    val v = rawVals.getOrElse(k) { coreTempC }
+                    if (v > maxIntC) maxIntC = v
                 }
 
                 val vAxial = predictor.computeAxialConductionRateCPerS(rawVals, coreIdx, runningAlpha)
@@ -265,11 +286,16 @@ class DetailsViewModel (
                     if (negAmbStreak >= 2) {
                         inRest = true
                         restStartMs = timestamp
+                        steadyHotStreak = 0
                         peakInRest = coreTempC
                         coolStreak = 0
                         dCorePull = max(dCoreEma, 0.01)
                         lAtPull = predictor.buildOrthogonalSlabProfile(
-                            coreTempC, max(vPerp, dCoreEma * 0.85), tLagSec, runningAlpha
+                            coreTempC = coreTempC,
+                            vPerpCPerS = max(vPerp, dCoreEma * 0.85),
+                            alpha = runningAlpha,
+                            ambientTempC = max(ambTempC, recentCookingAmbC),
+                            maxInternalTempC = maxIntC
                         ).halfThicknessMeters
                         restSamples.clear()
                         rowEvent = "Removed / Resting"
@@ -278,11 +304,18 @@ class DetailsViewModel (
                     negAmbStreak = 0
                     if (dAmbRaw < -0.35) rowEvent = "Lid Opened"
                 } else {
-                    if (dAmbRaw > 0.25 && ambTempC > surfTempC + 25.0) {
+                    if (dAmbRaw > -0.05 && ambTempC > surfTempC + 15.0) {
+                        steadyHotStreak++
+                    } else {
+                        steadyHotStreak = 0
+                    }
+
+                    if ((dAmbRaw > 0.25 && ambTempC > surfTempC + 20.0) || steadyHotStreak >= 3) {
                         inRest = false
                         negAmbStreak = 0
+                        steadyHotStreak = 0
                         coolStreak = 0
-                        rowEvent = "Returned to Heat"
+                        rowEvent = "Steady Heat"
                     } else {
                         if (coreTempC > peakInRest) {
                             peakInRest = coreTempC
@@ -312,7 +345,16 @@ class DetailsViewModel (
                 runningAlpha = 0.25 * estimatedAlpha + 0.75 * runningAlpha
 
                 val effSurfForPhi = if (isOrtho) {
-                    max(surfTempC, predictor.buildOrthogonalSlabProfile(coreTempC, vPerp, tLagSec, runningAlpha).estimatedSurfaceTempC)
+                    max(
+                        surfTempC,
+                        predictor.buildOrthogonalSlabProfile(
+                            coreTempC = coreTempC,
+                            vPerpCPerS = vPerp,
+                            alpha = runningAlpha,
+                            ambientTempC = max(ambTempC, recentCookingAmbC),
+                            maxInternalTempC = maxIntC
+                        ).estimatedSurfaceTempC
+                    )
                 } else {
                     surfTempC
                 }
@@ -355,7 +397,12 @@ class DetailsViewModel (
                     inRest -> {
                         rowMode = "REST_LIVE"
                         val slab = predictor.buildOrthogonalSlabProfile(
-                            coreTempC, max(vPerp, dCoreEma * 0.85), tLagSec, runningAlpha, fixedHalfThicknessMeters = lAtPull
+                            coreTempC = coreTempC,
+                            vPerpCPerS = max(vPerp, dCoreEma * 0.85),
+                            alpha = runningAlpha,
+                            ambientTempC = max(ambTempC, recentCookingAmbC),
+                            maxInternalTempC = maxIntC,
+                            fixedHalfThicknessMeters = lAtPull
                         )
                         val cnRes = predictor.predictRestingTrajectory(
                             profile = slab.profileC,
@@ -382,7 +429,13 @@ class DetailsViewModel (
                     }
                     isOrtho -> {
                         rowMode = "ORTHO_SLAB"
-                        val slab = predictor.buildOrthogonalSlabProfile(coreTempC, vPerp, tLagSec, runningAlpha)
+                        val slab = predictor.buildOrthogonalSlabProfile(
+                            coreTempC = coreTempC,
+                            vPerpCPerS = vPerp,
+                            alpha = runningAlpha,
+                            ambientTempC = max(ambTempC, recentCookingAmbC),
+                            maxInternalTempC = maxIntC
+                        )
                         predictor.predictRestingTrajectory(
                             profile = slab.profileC,
                             radiusMeters = slab.halfThicknessMeters,
@@ -396,11 +449,10 @@ class DetailsViewModel (
                     }
                     else -> {
                         rowMode = "AXIAL_1D"
-                        val spanCount = surfIdx - coreIdx + 1
-                        val activeProfile = DoubleArray(spanCount) { idx -> rawVals.getOrElse(coreIdx + idx) { 0.0 } }
+                        val (activeProfile, radialMeters) = selectBestAxialProfile(rawVals, coreIdx, surfIdx, coreTempC)
                         predictor.predictRestingTrajectory(
                             profile = activeProfile,
-                            radiusMeters = max(0.012, (surfIdx - coreIdx) * CarryoverPredictor.SENSOR_SPACING_METERS),
+                            radiusMeters = radialMeters,
                             alpha = runningAlpha,
                             meatType = meatType,
                             restingEnvironment = restingEnv,

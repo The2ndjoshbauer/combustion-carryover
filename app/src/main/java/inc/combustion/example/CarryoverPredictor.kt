@@ -220,8 +220,6 @@ class CarryoverPredictor {
         private const val STEFAN_BOLTZMANN = 5.670374419e-8
         private const val LATENT_HEAT_VAPORIZATION_J_PER_KG = 2.257e6
         private const val CRITICAL_MOISTURE_FRACTION = 0.52
-        private const val FO_THERMAL_LAG_1C = 0.095
-        private const val DEFAULT_CRUST_CAP_C = 105.0
     }
 
     private val grid = DoubleArray(NUM_NODES)
@@ -233,10 +231,6 @@ class CarryoverPredictor {
     private val cPrime = DoubleArray(NUM_NODES)
     private val dPrime = DoubleArray(NUM_NODES)
 
-    /**
-     * Computes axial heat conduction rate (dT/dt from probe-shaft curvature) at the core sensor.
-     * Used to detect horizontal insertions where perpendicular top/bottom heat dominates.
-     */
     fun computeAxialConductionRateCPerS(
         temperatures: List<Double>,
         coreIndex: Int,
@@ -258,30 +252,29 @@ class CarryoverPredictor {
 
     /**
      * Reconstructs the transverse 1D planar slab profile T(z) = T_core + dT * (1 - cos(pi*z / (2*L)))
-     * from perpendicular core heating rate v_perp and observed thermal penetration lag.
+     * using an ambient-coupled wet-subsurface crust ceiling (eliminating brittle t_lag timers).
      */
     fun buildOrthogonalSlabProfile(
         coreTempC: Double,
         vPerpCPerS: Double,
-        thermalLagSeconds: Double?,
+        thermalLagSeconds: Double? = null,
         alpha: Double,
-        crustCapC: Double = DEFAULT_CRUST_CAP_C,
+        ambientTempC: Double = 105.0,
+        maxInternalTempC: Double = coreTempC,
         fixedHalfThicknessMeters: Double? = null
     ): OrthogonalSlabProfile {
         val safeAlpha = max(8.0e-8, alpha)
         val safeVPerp = max(1.0e-4, vPerpCPerS)
 
-        val halfThicknessM = fixedHalfThicknessMeters ?: run {
-            val lFromLag = if (thermalLagSeconds != null && thermalLagSeconds >= 20.0) {
-                sqrt((safeAlpha * thermalLagSeconds) / FO_THERMAL_LAG_1C)
-            } else {
-                0.015
-            }
-            val lFromCap = sqrt(
-                ((PI * PI) / 4.0) * safeAlpha * max(15.0, crustCapC - coreTempC) / safeVPerp
-            )
-            min(lFromLag, lFromCap * 1.05).coerceIn(0.007, 0.035)
-        }
+        val ambientCoupledCap = min(96.0, ambientTempC * 0.92 + 5.0)
+        val crustCapC = min(
+            98.0,
+            max(coreTempC + 6.0, max(maxInternalTempC + 2.0, ambientCoupledCap))
+        )
+
+        val halfThicknessM = fixedHalfThicknessMeters ?: sqrt(
+            ((PI * PI) / 4.0) * safeAlpha * max(6.0, crustCapC - coreTempC) / safeVPerp
+        ).coerceIn(0.007, 0.025)
 
         val numPts = 15
         val deltaT = (4.0 * halfThicknessM * halfThicknessM / (PI * PI * safeAlpha)) * safeVPerp
@@ -297,11 +290,6 @@ class CarryoverPredictor {
         )
     }
 
-    /**
-     * Online IHTP diffusivity estimator bounded by Choi & Okos fiber anisotropy.
-     * Locks to Choi & Okos baseline during orthogonal heating so unseen vertical heat
-     * does not falsely pin alpha_eff at its upper clamp.
-     */
     fun estimateEffectiveDiffusivity(
         currentTemps: List<Double>,
         prevTemps: DoubleArray?,
@@ -395,7 +383,7 @@ class CarryoverPredictor {
         restingEnvironment: RestingEnvironment = RestingEnvironment.CERAMIC_PLATE,
         surfaceMoisturePhi: Double = 0.75,
         targetTempC: Double = 57.2,
-        geometryShapeFactor: Int = 1 // 0 = Planar Slab, 1 = Infinite Cylinder
+        geometryShapeFactor: Int = 1
     ): CarryoverPredictionResult {
         if (profile.size < 2) {
             val single = profile.firstOrNull() ?: 0.0
@@ -414,7 +402,6 @@ class CarryoverPredictor {
             if (v > profileMax) profileMax = v
         }
 
-        // Guardrail: prevent raw/cold meat warming in room air from registering as carryover
         if (initialCoreC < 25.0 && profileMax <= restingEnvironment.ambientTempC + 2.0) {
             return CarryoverPredictionResult(
                 peakCoreTempC = initialCoreC,
@@ -462,14 +449,12 @@ class CarryoverPredictor {
 
             val r = (effectiveAlpha * dt) / (2.0 * dx * dx)
 
-            // 1. Center Core Node (i = 0)
             val centerCoeff = 2.0 * (m + 1) * r
             a[0] = 0.0
             b[0] = 1.0 + centerCoeff
             c[0] = -centerCoeff
             d[0] = (1.0 - centerCoeff) * grid[0] + centerCoeff * grid[1]
 
-            // 2. Interior Nodes
             for (i in 1 until last) {
                 val wMinus = 1.0 - (m / (2.0 * i))
                 val wPlus = 1.0 + (m / (2.0 * i))
@@ -479,7 +464,6 @@ class CarryoverPredictor {
                 d[i] = r * wMinus * grid[i - 1] + (1.0 - 2.0 * r) * grid[i] + r * wPlus * grid[i + 1]
             }
 
-            // 3. Coupled Convective + Radiative + Falling-Rate Evaporative Surface Boundary
             val surfTempC = grid[last]
             val surfK = surfTempC + 273.15
             val hRad = env.emissivity * STEFAN_BOLTZMANN *
@@ -520,7 +504,6 @@ class CarryoverPredictor {
                 (1.0 - 2.0 * r * (1.0 + bi)) * surfTempC +
                 4.0 * r * bi * env.ambientTempC - evapCoolingTempDrop
 
-            // 4. Thomas Algorithm (TDMA)
             cPrime[0] = c[0] / b[0]
             dPrime[0] = d[0] / b[0]
             for (i in 1..last) {

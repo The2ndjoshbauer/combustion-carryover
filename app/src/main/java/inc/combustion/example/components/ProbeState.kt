@@ -14,7 +14,6 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -181,18 +180,17 @@ data class ProbeState(
     private var lastHistorySampleTimestampMs: Long = 0L
 
     // Orthogonal Flux & Resting Relaxation State
-    private var heatOnsetTimestampMs: Long? = null
-    private var heatOnsetCoreC: Double? = null
-    private var thermalLagSeconds: Double? = null
+    private var recentCookingAmbientC: Double = 23.0
     private var dCoreEmaCPerS: Double = 0.0
     private var vPerpCPerS: Double = 0.0
     private var negAmbDropStreak: Int = 0
+    private var steadyHotInRestStreak: Int = 0
     private var restStartTimestampMs: Long? = null
     private var peakSeenInRestC: Double = 0.0
     private var coolingStreakInRest: Int = 0
     private var dCoreAtPullCPerS: Double = 0.01
     private var halfThicknessAtPullM: Double = 0.014
-    private val restDecaySamples = ArrayList<Pair<Double, Double>>() // (t_rest_s, dCoreEma)
+    private val restDecaySamples = ArrayList<Pair<Double, Double>>()
 
     val isUploading = mutableStateOf(false)
 
@@ -229,6 +227,15 @@ data class ProbeState(
         recalculateCarryover()
     }
 
+    private fun maxInternalTempC(fallbackC: Double): Double {
+        var m = fallbackC
+        for (idx in 0..6) {
+            val v = temperaturesCelsius[idx]
+            if (v > m) m = v
+        }
+        return m
+    }
+
     fun updateProbeState(state: Probe, downloads: Int) {
         macAddress.value = state.mac
         firmwareVersion.value = state.fwVersion?.toString() ?: ""
@@ -250,7 +257,8 @@ data class ProbeState(
         coreIndexState.value = lastCoreIndex
         surfaceIndexState.value = lastSurfaceIndex
 
-        val instantRadiusM = max(0.012, (lastSurfaceIndex - lastCoreIndex) * CarryoverPredictor.SENSOR_SPACING_METERS)
+        val spanSteps = max(2, abs(lastSurfaceIndex - lastCoreIndex))
+        val instantRadiusM = max(0.012, spanSteps * CarryoverPredictor.SENSOR_SPACING_METERS)
         smoothedRadiusMeters = if (!filterInitialized) instantRadiusM else 0.25 * instantRadiusM + 0.75 * smoothedRadiusMeters
 
         val nowMs = System.currentTimeMillis()
@@ -303,7 +311,6 @@ data class ProbeState(
                 }
             }
 
-            // Raw derivatives for unmasked flip, lid-open, removal, and orthogonal flux detection
             val dAmbRaw = previousRawAmbC?.let { (ambC - it) / dtSec } ?: 0.0
             val dSurfRaw = previousRawSurfC?.let { (surfC - it) / dtSec } ?: 0.0
             val dCoreRaw = previousRawCoreC?.let { (coreC - it) / dtSec } ?: 0.0
@@ -311,18 +318,13 @@ data class ProbeState(
             dCoreEmaCPerS = if (!filterInitialized) 0.0 else 0.40 * dCoreRaw + 0.60 * dCoreEmaCPerS
             coreHeatingRateCPerSState.value = dCoreEmaCPerS
 
-            // 1. Track heat onset & thermal penetration lag (+1.0°C at core)
-            if (heatOnsetTimestampMs == null && ambC > 28.0 && dAmbRaw > 0.12) {
-                heatOnsetTimestampMs = nowMs
-                heatOnsetCoreC = coreC
-            }
-            val onsetMs = heatOnsetTimestampMs
-            val onsetCore = heatOnsetCoreC
-            if (onsetMs != null && onsetCore != null && thermalLagSeconds == null && coreC >= onsetCore + 1.0) {
-                thermalLagSeconds = ((nowMs - onsetMs) / 1000.0).coerceIn(20.0, 900.0)
+            if (!isRestingModeState.value) {
+                recentCookingAmbientC = if (!filterInitialized) ambC else 0.25 * ambC + 0.75 * recentCookingAmbientC
             }
 
-            // 2. Orthogonal flux detection (horizontal probe in flat steak/chop)
+            val maxIntC = maxInternalTempC(coreC)
+
+            // Orthogonal flux detection (horizontal probe in flat steak/chicken)
             val vAxial = predictor.computeAxialConductionRateCPerS(
                 temperatures = temperaturesCelsius,
                 coreIndex = lastCoreIndex,
@@ -332,20 +334,22 @@ data class ProbeState(
             val isOrtho = (dCoreEmaCPerS > 0.015) && (dCoreEmaCPerS > 2.0 * max(vAxial, 0.003))
             isOrthogonalHeatingState.value = isOrtho
 
-            // 3. Removal / Resting Mode & Flip/Lid detection on raw ambient/surface slopes
+            // Removal / Resting Mode with burner-turndown recovery
             if (!isRestingModeState.value && coreC > 35.0 && dAmbRaw < -0.15) {
                 negAmbDropStreak++
                 if (negAmbDropStreak >= 2) {
                     isRestingModeState.value = true
                     restStartTimestampMs = nowMs
+                    steadyHotInRestStreak = 0
                     peakSeenInRestC = coreC
                     coolingStreakInRest = 0
                     dCoreAtPullCPerS = max(dCoreEmaCPerS, 0.01)
                     val pullSlab = predictor.buildOrthogonalSlabProfile(
                         coreTempC = coreC,
                         vPerpCPerS = max(vPerpCPerS, dCoreEmaCPerS * 0.85),
-                        thermalLagSeconds = thermalLagSeconds,
-                        alpha = effectiveDiffusivityState.value
+                        alpha = effectiveDiffusivityState.value,
+                        ambientTempC = max(ambC, recentCookingAmbientC),
+                        maxInternalTempC = maxIntC
                     )
                     halfThicknessAtPullM = pullSlab.halfThicknessMeters
                     estimatedHalfThicknessMetersState.value = halfThicknessAtPullM
@@ -368,12 +372,19 @@ data class ProbeState(
                     }
                 }
             } else {
-                // Inside Resting Mode: watch for return to heat or post-peak cooling
-                if (dAmbRaw > 0.25 && ambC > surfC + 25.0) {
+                // Exit Resting Mode if ambient rebounds OR stays steadily hot (>15°C above surface while not dropping)
+                if (dAmbRaw > -0.05 && ambC > surfC + 15.0) {
+                    steadyHotInRestStreak++
+                } else {
+                    steadyHotInRestStreak = 0
+                }
+
+                if ((dAmbRaw > 0.25 && ambC > surfC + 20.0) || steadyHotInRestStreak >= 3) {
                     isRestingModeState.value = false
                     negAmbDropStreak = 0
+                    steadyHotInRestStreak = 0
                     coolingStreakInRest = 0
-                    lastFlipOrLidEvent.value = "Returned to Heat"
+                    lastFlipOrLidEvent.value = "Steady Heat"
                 } else {
                     if (coreC > peakSeenInRestC) {
                         peakSeenInRestC = coreC
@@ -395,7 +406,6 @@ data class ProbeState(
             }
             previousSurfaceDerivativeCPerS = 0.4 * dSurfRaw + 0.6 * previousSurfaceDerivativeCPerS
 
-            // 4. Online IHTP Diffusivity Update (locked to Choi & Okos baseline under orthogonal heating)
             val estimatedAlpha = predictor.estimateEffectiveDiffusivity(
                 currentTemps = temperaturesCelsius,
                 prevTemps = snapshotPrev ?: previousFilteredTempsC,
@@ -408,13 +418,13 @@ data class ProbeState(
             )
             effectiveDiffusivityState.value = 0.25 * estimatedAlpha + 0.75 * effectiveDiffusivityState.value
 
-            // 5. Crust Moisture Availability phi_w (uses reconstructed seared crust when orthogonal)
             val effectiveSurfForPhi = if (isOrtho) {
                 val slab = predictor.buildOrthogonalSlabProfile(
                     coreTempC = coreC,
                     vPerpCPerS = vPerpCPerS,
-                    thermalLagSeconds = thermalLagSeconds,
-                    alpha = effectiveDiffusivityState.value
+                    alpha = effectiveDiffusivityState.value,
+                    ambientTempC = ambC,
+                    maxInternalTempC = maxIntC
                 )
                 estimatedHalfThicknessMetersState.value = slab.halfThicknessMeters
                 max(surfC, slab.estimatedSurfaceTempC)
@@ -431,7 +441,6 @@ data class ProbeState(
                 isWrapped = selectedRestingEnvironment.value.isInsulated
             )
 
-            // 6. Real-time USDA FSIS Pasteurization & Arrhenius Collagen Hydrolysis
             if (coreC in 10.0..54.44) {
                 comeUpDurationMinutes.value = comeUpDurationMinutes.value + (dtSec / 60.0)
                 if (comeUpDurationMinutes.value > 120.0) {
@@ -611,20 +620,48 @@ data class ProbeState(
         return if (slope < -0.003) -1.0 / slope else null
     }
 
+    private fun selectBestAxialProfile(coreIdx: Int, surfIdx: Int, coreC: Double): Pair<DoubleArray, Double> {
+        val handleProfile = if (coreIdx < surfIdx && surfIdx in 0..7) {
+            DoubleArray(surfIdx - coreIdx + 1) { i -> temperaturesCelsius[coreIdx + i] }
+        } else null
+        val tipProfile = if (coreIdx > 0) {
+            DoubleArray(coreIdx + 1) { i -> temperaturesCelsius[coreIdx - i] }
+        } else null
+
+        val handleMax = handleProfile?.maxOrNull() ?: Double.NEGATIVE_INFINITY
+        val tipMax = tipProfile?.maxOrNull() ?: Double.NEGATIVE_INFINITY
+
+        return when {
+            handleProfile != null && handleMax >= tipMax ->
+                handleProfile to max(0.012, (handleProfile.size - 1) * CarryoverPredictor.SENSOR_SPACING_METERS)
+            tipProfile != null ->
+                tipProfile to max(0.012, (tipProfile.size - 1) * CarryoverPredictor.SENSOR_SPACING_METERS)
+            else ->
+                doubleArrayOf(coreC, coreC) to 0.012
+        }
+    }
+
     fun recalculateCarryover() {
         val target = getEffectiveTargetTempC()
+        val safeCoreIdx = lastCoreIndex.coerceIn(0, 7)
+        val safeSurfIdx = lastSurfaceIndex.coerceIn(0, 7)
         val coreC = if (rawCoreTemperatureC.value > 0.0) {
             rawCoreTemperatureC.value
         } else {
-            temperaturesCelsius[lastCoreIndex.coerceIn(0, 7)]
+            temperaturesCelsius[safeCoreIdx]
         }
         val surfC = if (rawSurfaceTemperatureC.value > 0.0) {
             rawSurfaceTemperatureC.value
         } else {
-            temperaturesCelsius[lastSurfaceIndex.coerceIn(0, 7)]
+            temperaturesCelsius[safeSurfIdx]
+        }
+        val ambC = if (rawAmbientTemperatureC.value > 0.0) {
+            rawAmbientTemperatureC.value
+        } else {
+            temperaturesCelsius[7]
         }
 
-        if (!hasValidTemps || lastCoreIndex !in 0..7 || lastSurfaceIndex !in 0..7 || lastCoreIndex >= lastSurfaceIndex) {
+        if (!hasValidTemps) {
             suggestedPullTemp.value = "---"
             timeToPeakMinutes.value = "---"
             predictedRestingPeakTemp.value = "---"
@@ -636,15 +673,14 @@ data class ProbeState(
         val env = selectedRestingEnvironment.value
         val meat = selectedMeatType.value
         val alpha = effectiveDiffusivityState.value
+        val maxIntC = maxInternalTempC(coreC)
 
         val result: CarryoverPredictionResult = when {
-            // 1. Cold non-heating meat guardrail
             coreC < 25.0 && surfC <= env.ambientTempC + 2.0 && dCoreEmaCPerS < 0.015 -> {
                 solverModeLabel.value = "COLD"
                 CarryoverPredictionResult(coreC, 0.0, target, doubleArrayOf(coreC), 2.0)
             }
 
-            // 2. Live Post-Pull Resting Mode
             isRestingModeState.value -> {
                 if (coolingStreakInRest >= 3 && coreC <= peakSeenInRestC) {
                     solverModeLabel.value = "POST-PEAK"
@@ -654,8 +690,9 @@ data class ProbeState(
                     val slab = predictor.buildOrthogonalSlabProfile(
                         coreTempC = coreC,
                         vPerpCPerS = max(vPerpCPerS, dCoreEmaCPerS * 0.85),
-                        thermalLagSeconds = thermalLagSeconds,
                         alpha = alpha,
+                        ambientTempC = max(ambC, recentCookingAmbientC),
+                        maxInternalTempC = maxIntC,
                         fixedHalfThicknessMeters = halfThicknessAtPullM
                     )
                     val cnRes = predictor.predictRestingTrajectory(
@@ -693,14 +730,14 @@ data class ProbeState(
                 }
             }
 
-            // 3. Orthogonal Planar Slab Mode (horizontal probe in seared steak/chop)
             isOrthogonalHeatingState.value -> {
                 solverModeLabel.value = "ORTHO SLAB"
                 val slab = predictor.buildOrthogonalSlabProfile(
                     coreTempC = coreC,
                     vPerpCPerS = vPerpCPerS,
-                    thermalLagSeconds = thermalLagSeconds,
-                    alpha = alpha
+                    alpha = alpha,
+                    ambientTempC = max(ambC, recentCookingAmbientC),
+                    maxInternalTempC = maxIntC
                 )
                 estimatedHalfThicknessMetersState.value = slab.halfThicknessMeters
                 predictor.predictRestingTrajectory(
@@ -715,14 +752,12 @@ data class ProbeState(
                 )
             }
 
-            // 4. Standard Axial 1D Cylindrical Mode (roasts, briskets, deep vertical probes)
             else -> {
                 solverModeLabel.value = "AXIAL 1D"
-                val spanCount = lastSurfaceIndex - lastCoreIndex + 1
-                val activeProfile = DoubleArray(spanCount) { idx -> temperaturesCelsius[lastCoreIndex + idx] }
+                val (activeProfile, radialMeters) = selectBestAxialProfile(safeCoreIdx, safeSurfIdx, coreC)
                 predictor.predictRestingTrajectory(
                     profile = activeProfile,
-                    radiusMeters = smoothedRadiusMeters,
+                    radiusMeters = max(radialMeters, smoothedRadiusMeters),
                     alpha = alpha,
                     meatType = meat,
                     restingEnvironment = env,
