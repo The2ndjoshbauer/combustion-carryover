@@ -26,6 +26,7 @@ import com.github.mikephil.charting.components.YAxis
 import com.github.mikephil.charting.data.Entry
 import com.github.mikephil.charting.data.LineData
 import com.github.mikephil.charting.data.LineDataSet
+import inc.combustion.example.CarryoverPredictor
 import inc.combustion.example.MeatType
 import inc.combustion.example.R
 import inc.combustion.example.RestingEnvironment
@@ -36,9 +37,19 @@ import inc.combustion.example.theme.Combustion_Red
 import inc.combustion.example.theme.Combustion_Yellow
 import inc.combustion.framework.ble.device.MeatMaterials
 import inc.combustion.framework.service.LoggedProbeDataPoint
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+private data class ComputedChartPoint(
+    val xMin: Float,
+    val coreDisplay: Float,
+    val surfDisplay: Float,
+    val peakDisplay: Float,
+    val pullDisplay: Float
+)
 
 @Composable
 fun CookingDashboard(
@@ -186,7 +197,12 @@ fun CookingDashboard(
                 selectedMeat = selectedMeat,
                 restingEnvironment = probeState.selectedRestingEnvironment.value,
                 surfaceMoisturePhi = probeState.surfaceMoisturePhiState.value,
-                effectiveDiffusivity = probeState.effectiveDiffusivityState.value
+                effectiveDiffusivity = probeState.effectiveDiffusivityState.value,
+                isOrthogonalHeating = probeState.isOrthogonalHeatingState.value,
+                orthogonalHalfThicknessM = probeState.estimatedHalfThicknessMetersState.value,
+                coreHeatingRateCPerS = probeState.coreHeatingRateCPerSState.value,
+                isRestingMode = probeState.isRestingModeState.value,
+                solverModeLabel = probeState.solverModeLabel.value
             )
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -362,6 +378,7 @@ private fun PhysicsTelemetrySummaryPanel(probeState: ProbeState) {
     val collagenPct = probeState.collagenConversionPct.value
     val moisturePhi = probeState.surfaceMoisturePhiState.value
     val eventStatus = probeState.lastFlipOrLidEvent.value
+    val solverMode = probeState.solverModeLabel.value
 
     val safetyStatusLabel: String
     val safetyBadgeColor: Color
@@ -388,12 +405,10 @@ private fun PhysicsTelemetrySummaryPanel(probeState: ProbeState) {
             .testTag("physics_telemetry_summary_panel"),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Row 1: Time to Peak & USDA FSIS Pasteurization Log-Kill
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Time to Peak metric box
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -401,7 +416,7 @@ private fun PhysicsTelemetrySummaryPanel(probeState: ProbeState) {
                     .padding(10.dp)
             ) {
                 Text(
-                    text = "TIME TO PEAK (t_peak)",
+                    text = "TIME TO PEAK ($solverMode)",
                     style = MaterialTheme.typography.overline,
                     color = Color(0xFFB0B8C1)
                 )
@@ -418,7 +433,6 @@ private fun PhysicsTelemetrySummaryPanel(probeState: ProbeState) {
                 )
             }
 
-            // USDA FSIS Pasteurization metric box
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -461,7 +475,6 @@ private fun PhysicsTelemetrySummaryPanel(probeState: ProbeState) {
             }
         }
 
-        // Row 2: Collagen Conversion % & Surface Moisture / Flip Detector
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -531,58 +544,81 @@ fun GlidePathRealTimeChart(
     val selectedMeat = probeState.selectedMeatType.value
     val restingEnv = probeState.selectedRestingEnvironment.value
     val liveSamples = probeState.glidePathHistory.toList()
-    val loggedCount = plotData.size
+    val loggedSnapshot = plotData.toList()
+    val effectiveAlpha = probeState.effectiveDiffusivityState.value
+    val surfacePhi = probeState.surfaceMoisturePhiState.value
 
-    val samplesToPlot: List<GlidePathSample> = remember(
-        loggedCount,
+    // Compute chart series off the Main UI thread and merge downloaded logs + live samples
+    val computedPoints by produceState<List<ComputedChartPoint>>(
+        initialValue = emptyList(),
+        loggedSnapshot.size,
         liveSamples.size,
         historyVersion,
         selectedMeat,
         restingEnv,
         targetTempC
     ) {
-        if (plotData.isNotEmpty()) {
-            val step = max(1, plotData.size / 120)
-            val sampledLogs = ArrayList<GlidePathSample>((plotData.size / step) + 2)
-            var idx = 0
-            while (idx < plotData.size) {
-                val dp = plotData[idx]
-                val coreIdx = dp.virtualCoreSensor.ordinal.coerceIn(0, 6)
-                val surfIdx = (dp.virtualSurfaceSensor.ordinal + 3).coerceIn(coreIdx + 1, 7)
-                val rawVals = dp.temperatures.values
-                sampledLogs.add(
-                    GlidePathSample(
-                        timestampMs = dp.timestamp.time,
-                        temperaturesC = DoubleArray(8) { i -> rawVals.getOrElse(i) { 0.0 } },
-                        coreIndex = coreIdx,
-                        surfaceIndex = surfIdx,
-                        coreTempC = dp.virtualCoreTemperature,
-                        surfaceTempC = dp.virtualSurfaceTemperature,
-                        effectiveAlpha = probeState.effectiveDiffusivityState.value
+        value = withContext(Dispatchers.Default) {
+            val predictor = CarryoverPredictor()
+            val merged = ArrayList<GlidePathSample>()
+
+            if (loggedSnapshot.isNotEmpty()) {
+                val step = max(1, loggedSnapshot.size / 90)
+                var idx = 0
+                while (idx < loggedSnapshot.size) {
+                    val dp = loggedSnapshot[idx]
+                    val coreIdx = dp.virtualCoreSensor.ordinal.coerceIn(0, 6)
+                    val surfIdx = (dp.virtualSurfaceSensor.ordinal + 3).coerceIn(coreIdx + 1, 7)
+                    val rawVals = dp.temperatures.values
+                    val spanCount = surfIdx - coreIdx + 1
+                    val prof = DoubleArray(spanCount) { i -> rawVals.getOrElse(coreIdx + i) { dp.virtualCoreTemperature } }
+                    val res = predictor.predictRestingTrajectory(
+                        profile = prof,
+                        radiusMeters = max(0.012, (surfIdx - coreIdx) * CarryoverPredictor.SENSOR_SPACING_METERS),
+                        alpha = effectiveAlpha,
+                        meatType = selectedMeat,
+                        restingEnvironment = restingEnv,
+                        surfaceMoisturePhi = surfacePhi,
+                        targetTempC = targetTempC
                     )
-                )
-                idx += step
-            }
-            val lastDp = plotData.last()
-            if (sampledLogs.lastOrNull()?.timestampMs != lastDp.timestamp.time) {
-                val coreIdx = lastDp.virtualCoreSensor.ordinal.coerceIn(0, 6)
-                val surfIdx = (lastDp.virtualSurfaceSensor.ordinal + 3).coerceIn(coreIdx + 1, 7)
-                val rawVals = lastDp.temperatures.values
-                sampledLogs.add(
-                    GlidePathSample(
-                        timestampMs = lastDp.timestamp.time,
-                        temperaturesC = DoubleArray(8) { i -> rawVals.getOrElse(i) { 0.0 } },
-                        coreIndex = coreIdx,
-                        surfaceIndex = surfIdx,
-                        coreTempC = lastDp.virtualCoreTemperature,
-                        surfaceTempC = lastDp.virtualSurfaceTemperature,
-                        effectiveAlpha = probeState.effectiveDiffusivityState.value
+                    merged.add(
+                        GlidePathSample(
+                            timestampMs = dp.timestamp.time,
+                            temperaturesC = DoubleArray(8) { i -> rawVals.getOrElse(i) { 0.0 } },
+                            coreIndex = coreIdx,
+                            surfaceIndex = surfIdx,
+                            coreTempC = dp.virtualCoreTemperature,
+                            surfaceTempC = dp.virtualSurfaceTemperature,
+                            effectiveAlpha = effectiveAlpha,
+                            predictedPeakCoreC = res.peakCoreTempC,
+                            suggestedPullTempC = res.pullTempC
+                        )
                     )
+                    idx += step
+                }
+                val lastLogTime = loggedSnapshot.last().timestamp.time
+                liveSamples.filter { it.timestampMs > lastLogTime }.forEach { merged.add(it) }
+            } else {
+                merged.addAll(liveSamples)
+            }
+
+            if (merged.isEmpty()) return@withContext emptyList()
+
+            val startMs = merged.first().timestampMs
+            var lastX = -1f
+            merged.map { sample ->
+                val rawMin = ((sample.timestampMs - startMs) / 60000.0f)
+                val xVal = if (lastX >= 0f && rawMin <= lastX) lastX + 0.02f else rawMin
+                lastX = xVal
+                val pullAdjustedC = targetTempC - (sample.predictedPeakCoreC - sample.coreTempC).coerceAtLeast(0.0)
+                ComputedChartPoint(
+                    xMin = xVal,
+                    coreDisplay = probeState.toDisplayTemperature(sample.coreTempC).toFloat(),
+                    surfDisplay = probeState.toDisplayTemperature(sample.surfaceTempC).toFloat(),
+                    peakDisplay = probeState.toDisplayTemperature(sample.predictedPeakCoreC).toFloat(),
+                    pullDisplay = probeState.toDisplayTemperature(pullAdjustedC).toFloat()
                 )
             }
-            sampledLogs
-        } else {
-            liveSamples
         }
     }
 
@@ -611,7 +647,7 @@ fun GlidePathRealTimeChart(
                     letterSpacing = 1.2.sp
                 )
                 Text(
-                    text = if (samplesToPlot.isNotEmpty()) "${samplesToPlot.size} pts" else "Live",
+                    text = if (computedPoints.isNotEmpty()) "${computedPoints.size} pts" else "Live",
                     style = MaterialTheme.typography.caption,
                     color = Combustion_Yellow
                 )
@@ -631,7 +667,7 @@ fun GlidePathRealTimeChart(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            if (samplesToPlot.isEmpty() && probeState.rawCoreTemperatureC.value <= 0.0) {
+            if (computedPoints.isEmpty() && probeState.rawCoreTemperatureC.value <= 0.0) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -658,9 +694,8 @@ fun GlidePathRealTimeChart(
                     update = { chart ->
                         updateGlidePathChartData(
                             chart = chart,
-                            samples = samplesToPlot,
-                            probeState = probeState,
-                            targetTempC = targetTempC
+                            points = computedPoints,
+                            targetDisplay = probeState.toDisplayTemperature(targetTempC).toFloat()
                         )
                     }
                 )
@@ -704,8 +739,6 @@ private fun configureGlidePathChart(chart: LineChart) {
     chart.setPinchZoom(true)
     chart.setDrawGridBackground(false)
     chart.setBackgroundColor(Color.Transparent.toArgb())
-
-    // Legend is rendered cleanly in Compose header above the chart
     chart.legend.isEnabled = false
 
     chart.xAxis.apply {
@@ -730,63 +763,23 @@ private fun configureGlidePathChart(chart: LineChart) {
 
 private fun updateGlidePathChartData(
     chart: LineChart,
-    samples: List<GlidePathSample>,
-    probeState: ProbeState,
-    targetTempC: Double
+    points: List<ComputedChartPoint>,
+    targetDisplay: Float
 ) {
-    val activeSamples = if (samples.isNotEmpty()) {
-        samples
-    } else {
-        val now = System.currentTimeMillis()
-        listOf(
-            GlidePathSample(
-                timestampMs = now,
-                temperaturesC = DoubleArray(8) { probeState.temperaturesCelsius.getOrElse(it) { 0.0 } },
-                coreIndex = probeState.coreIndexState.value,
-                surfaceIndex = probeState.surfaceIndexState.value,
-                coreTempC = probeState.rawCoreTemperatureC.value,
-                surfaceTempC = probeState.rawSurfaceTemperatureC.value,
-                effectiveAlpha = probeState.effectiveDiffusivityState.value
-            )
-        )
+    if (points.isEmpty()) return
+
+    val coreEntries = ArrayList<Entry>(points.size + 1)
+    val surfaceEntries = ArrayList<Entry>(points.size + 1)
+    val peakEntries = ArrayList<Entry>(points.size + 1)
+    val pullTargetEntries = ArrayList<Entry>(points.size + 1)
+
+    for (pt in points) {
+        coreEntries.add(Entry(pt.xMin, pt.coreDisplay))
+        surfaceEntries.add(Entry(pt.xMin, pt.surfDisplay))
+        peakEntries.add(Entry(pt.xMin, pt.peakDisplay))
+        pullTargetEntries.add(Entry(pt.xMin, pt.pullDisplay))
     }
 
-    val coreEntries = ArrayList<Entry>(activeSamples.size + 1)
-    val surfaceEntries = ArrayList<Entry>(activeSamples.size + 1)
-    val peakEntries = ArrayList<Entry>(activeSamples.size + 1)
-    val pullTargetEntries = ArrayList<Entry>(activeSamples.size + 1)
-
-    val startTimeMs = activeSamples.first().timestampMs
-
-    activeSamples.forEachIndexed { index, sample ->
-        val rawElapsedMin = ((sample.timestampMs - startTimeMs) / 60000.0f)
-        val xVal = if (index > 0 && rawElapsedMin <= coreEntries.last().x) {
-            coreEntries.last().x + 0.02f
-        } else {
-            rawElapsedMin
-        }
-
-        val (peakCoreC, suggestedPullC) = probeState.computeSampleCarryover(
-            profileTempsC = sample.temperaturesC,
-            coreIdx = sample.coreIndex,
-            surfIdx = sample.surfaceIndex,
-            coreTempC = sample.coreTempC,
-            targetTempC = targetTempC,
-            alpha = sample.effectiveAlpha
-        )
-
-        val coreDisplay = probeState.toDisplayTemperature(sample.coreTempC).toFloat()
-        val surfDisplay = probeState.toDisplayTemperature(sample.surfaceTempC).toFloat()
-        val peakDisplay = probeState.toDisplayTemperature(peakCoreC).toFloat()
-        val pullDisplay = probeState.toDisplayTemperature(suggestedPullC).toFloat()
-
-        coreEntries.add(Entry(xVal, coreDisplay))
-        surfaceEntries.add(Entry(xVal, surfDisplay))
-        peakEntries.add(Entry(xVal, peakDisplay))
-        pullTargetEntries.add(Entry(xVal, pullDisplay))
-    }
-
-    // If only 1 data point has arrived so far, add a second point at +0.1 min so all 4 lines render visibly
     if (coreEntries.size == 1) {
         coreEntries.add(Entry(0.1f, coreEntries[0].y))
         surfaceEntries.add(Entry(0.1f, surfaceEntries[0].y))
@@ -844,7 +837,6 @@ private fun updateGlidePathChartData(
         this.valueTextColor = valueTextColor
     }
 
-    val targetDisplay = probeState.toDisplayTemperature(targetTempC).toFloat()
     chart.axisLeft.removeAllLimitLines()
     val targetLimitLine = LimitLine(targetDisplay, "Target ${targetDisplay.roundToInt()}°").apply {
         lineWidth = 1.2f
@@ -942,9 +934,14 @@ fun V4PredictionCard(
     targetTempC: Double,
     meatType: MeatMaterials,
     selectedMeat: MeatType = MeatType.BEEF,
-    restingEnvironment: RestingEnvironment = RestingEnvironment.WOOD_BOARD,
+    restingEnvironment: RestingEnvironment = RestingEnvironment.CERAMIC_PLATE,
     surfaceMoisturePhi: Double = 0.75,
-    effectiveDiffusivity: Double
+    effectiveDiffusivity: Double,
+    isOrthogonalHeating: Boolean = false,
+    orthogonalHalfThicknessM: Double = 0.015,
+    coreHeatingRateCPerS: Double = 0.0,
+    isRestingMode: Boolean = false,
+    solverModeLabel: String = "AXIAL 1D"
 ) {
     val predictor = remember { PhysicsPredictor() }
 
@@ -962,10 +959,16 @@ fun V4PredictionCard(
         meatType,
         restingEnvironment,
         surfaceMoisturePhi,
+        effectiveDiffusivity,
+        isOrthogonalHeating,
+        isRestingMode,
         coreIndex,
         surfaceIndex
     ) {
-        if (currentCoreTempC > 20.0 && ambientTempC > 20.0) {
+        if (isRestingMode) {
+            predictionText = "RESTING MODE (Tracking Live Peak)"
+            textColor = Combustion_Red
+        } else if (currentCoreTempC > 20.0 && ambientTempC > 20.0) {
             predictionText = "Simulating Crank-Nicolson..."
 
             val seconds = predictor.predictSecondsToPull(
@@ -978,7 +981,11 @@ fun V4PredictionCard(
                 isWrapped = restingEnvironment.isInsulated,
                 customDiffusivity = effectiveDiffusivity,
                 restingEnvironment = restingEnvironment,
-                initialSurfaceMoisturePhi = surfaceMoisturePhi
+                initialSurfaceMoisturePhi = surfaceMoisturePhi,
+                isOrthogonalHeating = isOrthogonalHeating,
+                orthogonalHalfThicknessM = orthogonalHalfThicknessM,
+                coreHeatingRateCPerS = coreHeatingRateCPerS,
+                isRestingMode = false
             )
 
             when {
@@ -1012,7 +1019,7 @@ fun V4PredictionCard(
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(
-                text = "V5 CRANK-NICOLSON ORACLE (${meatType.displayName} • ${restingEnvironment.shortLabel})",
+                text = "V5.1 ORACLE ($solverModeLabel • ${meatType.displayName} • ${restingEnvironment.shortLabel})",
                 style = MaterialTheme.typography.overline,
                 color = Color.DarkGray
             )
@@ -1022,13 +1029,19 @@ fun V4PredictionCard(
                 style = MaterialTheme.typography.h6,
                 color = textColor
             )
+            val thicknessNote = if (isOrthogonalHeating) {
+                String.format(Locale.US, " | Est. Cut: %.2f\"", (orthogonalHalfThicknessM * 2.0) / 0.0254)
+            } else {
+                ""
+            }
             Text(
                 text = String.format(
                     Locale.US,
-                    "Calibrated α: %.2f × 10⁻⁷ m²/s (Fiber Anisotropy [%.2f, %.2f])",
+                    "Calibrated α: %.2f × 10⁻⁷ m²/s [%.2f–%.2f]%s",
                     effectiveDiffusivity * 1e7,
                     choiProps.alphaPerpM2PerS * 1e7,
-                    choiProps.alphaParallelM2PerS * 1e7
+                    choiProps.alphaParallelM2PerS * 1e7,
+                    thicknessNote
                 ),
                 style = MaterialTheme.typography.caption,
                 color = Color.DarkGray

@@ -13,7 +13,8 @@ class ThermalSimulator(
     private val meatMaterial: MeatMaterials? = null,
     initialSurfaceMoisturePhi: Double = 0.85,
     initialTemp: Double = 20.0,
-    initialProfile: DoubleArray? = null
+    initialProfile: DoubleArray? = null,
+    private val geometryShapeFactor: Int = 1 // 0 = Planar Slab (steaks/chops), 1 = Cylinder (roasts)
 ) {
     companion object {
         private const val STEFAN_BOLTZMANN = 5.670374419e-8
@@ -22,11 +23,9 @@ class ThermalSimulator(
         private const val LATENT_HEAT_VAPORIZATION_J_PER_KG = 2.257e6
     }
 
-    // Node 0 = Core (r = 0), Node numNodes - 1 = Surface (r = L)
     private val temps = DoubleArray(numNodes)
     private val nextTemps = DoubleArray(numNodes)
 
-    // Pre-allocated Thomas Algorithm (TDMA) buffers to avoid GC allocations
     private val a = DoubleArray(numNodes)
     private val b = DoubleArray(numNodes)
     private val c = DoubleArray(numNodes)
@@ -78,17 +77,19 @@ class ThermalSimulator(
         }
 
         val r = (alphaEffective * dtSeconds) / (2.0 * dx * dx)
+        val m = geometryShapeFactor.coerceIn(0, 2)
 
-        // 1. Center Core Node (i = 0, cylindrical symmetry dT/dr = 0)
+        // 1. Center Core Node (i = 0, symmetry dT/dr = 0 -> 2*(m+1)*r)
+        val centerCoeff = 2.0 * (m + 1) * r
         a[0] = 0.0
-        b[0] = 1.0 + 4.0 * r
-        c[0] = -4.0 * r
-        d[0] = (1.0 - 4.0 * r) * temps[0] + 4.0 * r * temps[1]
+        b[0] = 1.0 + centerCoeff
+        c[0] = -centerCoeff
+        d[0] = (1.0 - centerCoeff) * temps[0] + centerCoeff * temps[1]
 
-        // 2. Interior Nodes (i = 1 until last, cylindrical radial coordinates)
+        // 2. Interior Nodes (i = 1 until last)
         for (i in 1 until last) {
-            val wMinus = 1.0 - (1.0 / (2.0 * i))
-            val wPlus = 1.0 + (1.0 / (2.0 * i))
+            val wMinus = 1.0 - (m / (2.0 * i))
+            val wPlus = 1.0 + (m / (2.0 * i))
             a[i] = -r * wMinus
             b[i] = 1.0 + 2.0 * r
             c[i] = -r * wPlus
@@ -100,25 +101,21 @@ class ThermalSimulator(
         val surfK = surfTemp + 273.15
         val ambK = ambientTemp + 273.15
 
-        // Linearized Stefan-Boltzmann radiative coefficient h_rad = eps * sigma * (T_s + T_amb) * (T_s^2 + T_amb^2)
         val hRad = SURFACE_EMISSIVITY * STEFAN_BOLTZMANN *
             (surfK + ambK) * (surfK * surfK + ambK * ambK)
         val hTotal = heatTransferCoefficient + hRad
         val bi = (hTotal * dx) / kEffective
 
-        // Falling-rate crust drying regime: phi_w = 1.0 above M_crit, quadratic decay below M_crit
         val phiW = getSurfaceMoisturePhi()
         var effectiveBi = bi
         var evaporativeSink = 0.0
 
         if (waterContentPercent > 0.01 && surfTemp >= 58.0 && remainingSurfaceMoisture > 0.03 && ambientTemp > surfTemp) {
-            // Tetens saturation vapor pressure driving mass flux during active cooking
-            val pSatSurfKPa = 0.61078 * exp((17.27 * surfTemp.coerceAtMost(104.0)) / (surfTemp.coerceAtMost(104.0) + 237.3))
+            val clampedSurf = surfTemp.coerceAtMost(104.0)
+            val pSatSurfKPa = 0.61078 * exp((17.27 * clampedSurf) / (clampedSurf + 237.3))
             val massFluxKgPerM2S = 4.8e-6 * heatTransferCoefficient * phiW * (pSatSurfKPa - 1.5).coerceAtLeast(0.0)
             val qEvapWPerM2 = LATENT_HEAT_VAPORIZATION_J_PER_KG * massFluxKgPerM2S
 
-            // In the 68-84°C wet-bulb stall zone, latent heat absorbs a large share of convective input;
-            // as remainingSurfaceMoisture drops below M_crit, phiW falls quadratically and the crust dries past 100°C.
             val wetBulbDamping = if (surfTemp in 66.0..84.0) (1.0 - 0.55 * phiW) else (1.0 - 0.25 * phiW)
             effectiveBi *= wetBulbDamping.coerceIn(0.32, 1.0)
             evaporativeSink = ((1.2 * qEvapWPerM2 * dtSeconds) / (rhoCp * dx)).coerceAtMost(1.4 * dtSeconds)

@@ -10,12 +10,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.max
 
-/**
- * The V5 Oracle Brain.
- * Couples the Choi & Okos + Radiative + Falling-Rate Evaporative Crank-Nicolson active cooking
- * simulator with the resting CarryoverPredictor to predict "Time to Pull" rather than overcooking
- * to target on the heat.
- */
 class PhysicsPredictor {
 
     companion object {
@@ -35,31 +29,27 @@ class PhysicsPredictor {
         isWrapped: Boolean = false,
         customDiffusivity: Double? = null,
         restingEnvironment: RestingEnvironment? = null,
-        initialSurfaceMoisturePhi: Double = 0.75
+        initialSurfaceMoisturePhi: Double = 0.75,
+        isOrthogonalHeating: Boolean = false,
+        orthogonalHalfThicknessM: Double = 0.015,
+        coreHeatingRateCPerS: Double = 0.0,
+        isRestingMode: Boolean = false
     ): Long = withContext(Dispatchers.Default) {
+
+        if (isRestingMode) {
+            return@withContext 0L
+        }
 
         val validCoreIdx = coreIndex.coerceIn(0, 6)
         val validSurfIdx = surfaceIndex.coerceIn(validCoreIdx + 1, 7)
 
         val currentCoreC = temperaturesCelsius.getOrElse(validCoreIdx) { 0.0 }
         val currentSurfC = temperaturesCelsius.getOrElse(validSurfIdx) { 0.0 }
-        val drivingAmbientC = max(ambientTempC, currentSurfC)
-
-        // If neither the ambient environment nor current surface can reach target, return error
-        if (drivingAmbientC <= targetTempC && currentCoreC < targetTempC) {
-            return@withContext -1L
-        }
-
-        val activeProfile = DoubleArray(validSurfIdx - validCoreIdx + 1) { i ->
-            temperaturesCelsius[validCoreIdx + i]
-        }
-
-        val radiusMeters = max(0.012, (validSurfIdx - validCoreIdx) * SENSOR_SPACING_METERS)
         val alpha = customDiffusivity ?: meatType.diffusivity
         val env = restingEnvironment ?: if (isWrapped) {
             RestingEnvironment.TIGHT_FOIL
         } else {
-            RestingEnvironment.WOOD_BOARD
+            RestingEnvironment.CERAMIC_PLATE
         }
         val mappedMeatType = when (meatType) {
             MeatMaterials.BEEF_BRISKET -> MeatType.MARBLED_BEEF
@@ -70,7 +60,41 @@ class PhysicsPredictor {
             MeatMaterials.OTHER -> MeatType.OTHER
         }
 
-        // Check if meat has already reached the Pull Zone right now
+        val geometryM = if (isOrthogonalHeating) 0 else 1
+        val activeProfile: DoubleArray
+        val radiusMeters: Double
+        val drivingAmbientC: Double
+        val hcActive: Double
+
+        if (isOrthogonalHeating && coreHeatingRateCPerS > 0.015) {
+            val slab = carryoverOracle.buildOrthogonalSlabProfile(
+                coreTempC = currentCoreC,
+                vPerpCPerS = coreHeatingRateCPerS * 0.90,
+                thermalLagSeconds = null,
+                alpha = alpha,
+                fixedHalfThicknessMeters = orthogonalHalfThicknessM.coerceIn(0.007, 0.035)
+            )
+            activeProfile = slab.profileC
+            radiusMeters = slab.halfThicknessMeters
+            drivingAmbientC = max(max(ambientTempC, slab.estimatedSurfaceTempC + 15.0), 120.0)
+            hcActive = 95.0
+        } else {
+            activeProfile = DoubleArray(validSurfIdx - validCoreIdx + 1) { i ->
+                temperaturesCelsius[validCoreIdx + i]
+            }
+            radiusMeters = max(0.012, (validSurfIdx - validCoreIdx) * SENSOR_SPACING_METERS)
+            drivingAmbientC = max(ambientTempC, currentSurfC)
+            hcActive = when {
+                drivingAmbientC > 230.0 -> 45.0
+                drivingAmbientC > 150.0 -> 22.0
+                else -> 15.0
+            }
+        }
+
+        if (drivingAmbientC <= targetTempC && currentCoreC < targetTempC) {
+            return@withContext -1L
+        }
+
         val initialRestingPeak = carryoverOracle.predictRestingTrajectory(
             profile = activeProfile,
             radiusMeters = radiusMeters,
@@ -78,7 +102,8 @@ class PhysicsPredictor {
             meatType = mappedMeatType,
             restingEnvironment = env,
             surfaceMoisturePhi = initialSurfaceMoisturePhi,
-            targetTempC = targetTempC
+            targetTempC = targetTempC,
+            geometryShapeFactor = geometryM
         ).peakCoreTempC
 
         if (initialRestingPeak >= targetTempC) {
@@ -93,19 +118,13 @@ class PhysicsPredictor {
             thermalConductivity = meatType.thermalConductivity,
             meatMaterial = meatType,
             initialSurfaceMoisturePhi = initialSurfaceMoisturePhi,
-            initialProfile = activeProfile
+            initialProfile = activeProfile,
+            geometryShapeFactor = geometryM
         )
 
         var secondsElapsed = 0L
         val dtStep = 5L
         val maxSeconds = 24L * 60L * 60L
-
-        // Estimate convective heat transfer coefficient h_c based on cooking regime (Table 2)
-        val hcActive = when {
-            drivingAmbientC > 230.0 -> 45.0
-            drivingAmbientC > 150.0 -> 22.0
-            else -> 15.0
-        }
 
         while (secondsElapsed < maxSeconds) {
             sim.step(
@@ -115,7 +134,6 @@ class PhysicsPredictor {
             )
             secondsElapsed += dtStep
 
-            // Every 15 simulated seconds, check the Oracle resting carryover peak
             if (secondsElapsed % 15L == 0L || sim.getCoreTemp() >= targetTempC) {
                 val projectedPeak = carryoverOracle.predictRestingTrajectory(
                     profile = sim.getCurrentProfile(),
@@ -124,7 +142,8 @@ class PhysicsPredictor {
                     meatType = mappedMeatType,
                     restingEnvironment = env,
                     surfaceMoisturePhi = sim.getSurfaceMoisturePhi(),
-                    targetTempC = targetTempC
+                    targetTempC = targetTempC,
+                    geometryShapeFactor = geometryM
                 ).peakCoreTempC
                 if (projectedPeak >= targetTempC) {
                     break
@@ -136,7 +155,7 @@ class PhysicsPredictor {
             return@withContext -1L
         }
 
-        Log.d(TAG, "V5 Oracle Time to Pull: ${secondsElapsed / 60} min for target $targetTempC°C (${env.shortLabel})")
+        Log.d(TAG, "V5.1 Oracle Time to Pull: ${secondsElapsed / 60} min (ortho=$isOrthogonalHeating)")
         secondsElapsed
     }
 }

@@ -2,11 +2,14 @@ package inc.combustion.example
 
 import inc.combustion.framework.ble.device.ChoiOkosProperties
 import inc.combustion.framework.ble.device.MeatMaterials
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.sqrt
 
 enum class MeatType(
     val displayName: String,
@@ -123,11 +126,6 @@ enum class MeatType(
     }
 }
 
-/**
- * Table 2 Resting Environment Boundary Presets from the carryover physics research paper.
- * Models free-stream natural convection, surface radiation emissivity, evaporative mass-transfer
- * impedance, local air pocket temperature, and bottom contact conduction symmetry.
- */
 enum class RestingEnvironment(
     val displayName: String,
     val shortLabel: String,
@@ -146,6 +144,16 @@ enum class RestingEnvironment(
         evapMultiplier = 1.00,
         ambientTempC = 23.0,
         bottomFluxFactor = 1.00,
+        isInsulated = false
+    ),
+    CERAMIC_PLATE(
+        displayName = "Ceramic Plate / Counter",
+        shortLabel = "Plate",
+        hConvectiveWPerM2K = 14.0,
+        emissivity = 0.80,
+        evapMultiplier = 0.70,
+        ambientTempC = 23.0,
+        bottomFluxFactor = 0.85,
         isInsulated = false
     ),
     WOOD_BOARD(
@@ -190,6 +198,12 @@ enum class RestingEnvironment(
     )
 }
 
+data class OrthogonalSlabProfile(
+    val profileC: DoubleArray,
+    val halfThicknessMeters: Double,
+    val estimatedSurfaceTempC: Double
+)
+
 data class CarryoverPredictionResult(
     val peakCoreTempC: Double,
     val timeToPeakSeconds: Double,
@@ -201,11 +215,13 @@ data class CarryoverPredictionResult(
 class CarryoverPredictor {
 
     companion object {
+        const val SENSOR_SPACING_METERS = 0.006
         private const val NUM_NODES = 30
-        private const val SENSOR_SPACING_METERS = 0.006
         private const val STEFAN_BOLTZMANN = 5.670374419e-8
         private const val LATENT_HEAT_VAPORIZATION_J_PER_KG = 2.257e6
         private const val CRITICAL_MOISTURE_FRACTION = 0.52
+        private const val FO_THERMAL_LAG_1C = 0.095
+        private const val DEFAULT_CRUST_CAP_C = 105.0
     }
 
     private val grid = DoubleArray(NUM_NODES)
@@ -218,9 +234,73 @@ class CarryoverPredictor {
     private val dPrime = DoubleArray(NUM_NODES)
 
     /**
-     * Solves the Inverse Heat Transfer Problem (IHTP) online by estimating effective thermal
-     * diffusivity (alpha_eff) from interior sensor curvature (d2T/dx2) and rate of change (dT/dt),
-     * constrained by the Choi & Okos parallel/perpendicular muscle-fiber anisotropy envelope.
+     * Computes axial heat conduction rate (dT/dt from probe-shaft curvature) at the core sensor.
+     * Used to detect horizontal insertions where perpendicular top/bottom heat dominates.
+     */
+    fun computeAxialConductionRateCPerS(
+        temperatures: List<Double>,
+        coreIndex: Int,
+        alpha: Double
+    ): Double {
+        if (temperatures.size < 3) return 0.0
+        val idx = coreIndex.coerceIn(0, temperatures.lastIndex)
+        val dx2 = SENSOR_SPACING_METERS * SENSOR_SPACING_METERS
+        val laplacian = when {
+            idx in 1 until temperatures.lastIndex ->
+                (temperatures[idx - 1] - 2.0 * temperatures[idx] + temperatures[idx + 1]) / dx2
+            idx == 0 ->
+                2.0 * (temperatures[1] - temperatures[0]) / dx2
+            else ->
+                2.0 * (temperatures[idx - 1] - temperatures[idx]) / dx2
+        }
+        return (alpha * laplacian).coerceAtLeast(0.0)
+    }
+
+    /**
+     * Reconstructs the transverse 1D planar slab profile T(z) = T_core + dT * (1 - cos(pi*z / (2*L)))
+     * from perpendicular core heating rate v_perp and observed thermal penetration lag.
+     */
+    fun buildOrthogonalSlabProfile(
+        coreTempC: Double,
+        vPerpCPerS: Double,
+        thermalLagSeconds: Double?,
+        alpha: Double,
+        crustCapC: Double = DEFAULT_CRUST_CAP_C,
+        fixedHalfThicknessMeters: Double? = null
+    ): OrthogonalSlabProfile {
+        val safeAlpha = max(8.0e-8, alpha)
+        val safeVPerp = max(1.0e-4, vPerpCPerS)
+
+        val halfThicknessM = fixedHalfThicknessMeters ?: run {
+            val lFromLag = if (thermalLagSeconds != null && thermalLagSeconds >= 20.0) {
+                sqrt((safeAlpha * thermalLagSeconds) / FO_THERMAL_LAG_1C)
+            } else {
+                0.015
+            }
+            val lFromCap = sqrt(
+                ((PI * PI) / 4.0) * safeAlpha * max(15.0, crustCapC - coreTempC) / safeVPerp
+            )
+            min(lFromLag, lFromCap * 1.05).coerceIn(0.007, 0.035)
+        }
+
+        val numPts = 15
+        val deltaT = (4.0 * halfThicknessM * halfThicknessM / (PI * PI * safeAlpha)) * safeVPerp
+        val profile = DoubleArray(numPts) { i ->
+            val zNorm = i.toDouble() / (numPts - 1)
+            val rawT = coreTempC + deltaT * (1.0 - cos(0.5 * PI * zNorm))
+            min(rawT, crustCapC)
+        }
+        return OrthogonalSlabProfile(
+            profileC = profile,
+            halfThicknessMeters = halfThicknessM,
+            estimatedSurfaceTempC = profile.last()
+        )
+    }
+
+    /**
+     * Online IHTP diffusivity estimator bounded by Choi & Okos fiber anisotropy.
+     * Locks to Choi & Okos baseline during orthogonal heating so unseen vertical heat
+     * does not falsely pin alpha_eff at its upper clamp.
      */
     fun estimateEffectiveDiffusivity(
         currentTemps: List<Double>,
@@ -229,7 +309,8 @@ class CarryoverPredictor {
         coreIndex: Int,
         surfaceIndex: Int,
         baseDiffusivity: Double,
-        meatType: MeatType = MeatType.BEEF
+        meatType: MeatType = MeatType.BEEF,
+        isOrthogonalHeating: Boolean = false
     ): Double {
         val meanInteriorTempC = if (currentTemps.isNotEmpty()) {
             val cIdx = coreIndex.coerceIn(0, currentTemps.lastIndex)
@@ -243,6 +324,10 @@ class CarryoverPredictor {
         val minAnisotropyBound = 0.92 * props.alphaPerpM2PerS
         val maxAnisotropyBound = 1.08 * props.alphaParallelM2PerS
 
+        if (isOrthogonalHeating) {
+            return props.alphaMeanM2PerS.coerceIn(minAnisotropyBound, maxAnisotropyBound)
+        }
+
         if (prevTemps == null || dtSeconds <= 0.5 || surfaceIndex - coreIndex < 2) {
             return baseDiffusivity.coerceIn(minAnisotropyBound, maxAnisotropyBound)
         }
@@ -253,7 +338,6 @@ class CarryoverPredictor {
 
         for (i in (coreIndex + 1) until surfaceIndex.coerceAtMost(7)) {
             val dTdt = (currentTemps[i] - prevTemps[i]) / dtSeconds
-            // Radial cylindrical Laplacian: d2T/dr2 + (1/r)(dT/dr)
             val rIdx = max(1, i - coreIndex)
             val d2Tdr2 = currentTemps[i - 1] - 2.0 * currentTemps[i] + currentTemps[i + 1]
             val dTdr = 0.5 * (currentTemps[i + 1] - currentTemps[i - 1]) / rIdx
@@ -273,10 +357,6 @@ class CarryoverPredictor {
         }
     }
 
-    /**
-     * Estimates the falling-rate surface moisture availability factor phi_w in [0.05, 1.0]
-     * from surface temperature history and interior-to-surface heat flux balance.
-     */
     fun estimateSurfaceMoisturePhi(
         surfaceTempC: Double,
         subSurfaceTempC: Double,
@@ -292,12 +372,10 @@ class CarryoverPredictor {
             return previousPhi.coerceIn(0.35, 1.0)
         }
 
-        // Falling-rate crust dehydration accelerates when surface climbs past the 68-85°C evaporative plateau
         val dryingDrive = ((surfaceTempC - 65.0).coerceAtLeast(0.0) / 45.0) *
             ((ambientTempC - surfaceTempC).coerceAtLeast(10.0) / 120.0)
         val rawDecay = 0.00018 * dryingDrive * dtSeconds.coerceIn(0.5, 15.0)
 
-        // If surface temperature exceeds 96°C, crust is clearly in the falling-rate dry regime
         val tempCeilingPhi = when {
             surfaceTempC >= 105.0 -> 0.14
             surfaceTempC >= 95.0 -> 0.28
@@ -309,20 +387,15 @@ class CarryoverPredictor {
         return updated.coerceIn(0.08, 1.0)
     }
 
-    /**
-     * Runs a temperature-dependent Crank-Nicolson TDMA resting simulation with coupled
-     * convective + Stefan-Boltzmann radiative + Lewis-analogy falling-rate evaporative boundary losses.
-     * Integrates until the core temperature reaches its maximum (dT_core/dt <= 0) and returns
-     * both Peak Core Temp, Time-to-Peak (t_peak), Pull Temp, and the full resting trajectory.
-     */
     fun predictRestingTrajectory(
         profile: DoubleArray,
         radiusMeters: Double,
         alpha: Double,
         meatType: MeatType = MeatType.BEEF,
-        restingEnvironment: RestingEnvironment = RestingEnvironment.WOOD_BOARD,
+        restingEnvironment: RestingEnvironment = RestingEnvironment.CERAMIC_PLATE,
         surfaceMoisturePhi: Double = 0.75,
-        targetTempC: Double = 57.2
+        targetTempC: Double = 57.2,
+        geometryShapeFactor: Int = 1 // 0 = Planar Slab, 1 = Infinite Cylinder
     ): CarryoverPredictionResult {
         if (profile.size < 2) {
             val single = profile.firstOrNull() ?: 0.0
@@ -331,6 +404,23 @@ class CarryoverPredictor {
                 timeToPeakSeconds = 0.0,
                 pullTempC = targetTempC,
                 restingCoreTrajectoryC = doubleArrayOf(single),
+                dtStepSeconds = 2.0
+            )
+        }
+
+        val initialCoreC = profile.first()
+        var profileMax = initialCoreC
+        for (v in profile) {
+            if (v > profileMax) profileMax = v
+        }
+
+        // Guardrail: prevent raw/cold meat warming in room air from registering as carryover
+        if (initialCoreC < 25.0 && profileMax <= restingEnvironment.ambientTempC + 2.0) {
+            return CarryoverPredictionResult(
+                peakCoreTempC = initialCoreC,
+                timeToPeakSeconds = 0.0,
+                pullTempC = targetTempC,
+                restingCoreTrajectoryC = doubleArrayOf(initialCoreC),
                 dtStepSeconds = 2.0
             )
         }
@@ -346,7 +436,8 @@ class CarryoverPredictor {
         val dx = max(0.0005, radiusMeters / (NUM_NODES - 1))
         val dt = 2.0
         val last = NUM_NODES - 1
-        val maxSteps = 1200 // Up to 40 minutes of resting simulation
+        val maxSteps = 1200
+        val m = geometryShapeFactor.coerceIn(0, 2)
 
         var peakCoreTemp = grid[0]
         var timeToPeakSec = 0.0
@@ -357,7 +448,6 @@ class CarryoverPredictor {
 
         val env = restingEnvironment
         val ambientK = env.ambientTempC + 273.15
-        // Asymmetry correction for bottom board/pan contact reducing effective exposed perimeter
         val symmetrySurfaceScale = 0.55 + 0.45 * env.bottomFluxFactor
 
         for (step in 1..maxSteps) {
@@ -373,15 +463,16 @@ class CarryoverPredictor {
             val r = (effectiveAlpha * dt) / (2.0 * dx * dx)
 
             // 1. Center Core Node (i = 0)
+            val centerCoeff = 2.0 * (m + 1) * r
             a[0] = 0.0
-            b[0] = 1.0 + 4.0 * r
-            c[0] = -4.0 * r
-            d[0] = (1.0 - 4.0 * r) * grid[0] + 4.0 * r * grid[1]
+            b[0] = 1.0 + centerCoeff
+            c[0] = -centerCoeff
+            d[0] = (1.0 - centerCoeff) * grid[0] + centerCoeff * grid[1]
 
-            // 2. Interior Radial Nodes
+            // 2. Interior Nodes
             for (i in 1 until last) {
-                val wMinus = 1.0 - (1.0 / (2.0 * i))
-                val wPlus = 1.0 + (1.0 / (2.0 * i))
+                val wMinus = 1.0 - (m / (2.0 * i))
+                val wPlus = 1.0 + (m / (2.0 * i))
                 a[i] = -r * wMinus
                 b[i] = 1.0 + 2.0 * r
                 c[i] = -r * wPlus
@@ -391,37 +482,32 @@ class CarryoverPredictor {
             // 3. Coupled Convective + Radiative + Falling-Rate Evaporative Surface Boundary
             val surfTempC = grid[last]
             val surfK = surfTempC + 273.15
-
-            // Linearized Stefan-Boltzmann radiative heat transfer coefficient h_rad
             val hRad = env.emissivity * STEFAN_BOLTZMANN *
                 (surfK + ambientK) * (surfK * surfK + ambientK * ambientK)
             val hTotal = (env.hConvectiveWPerM2K + hRad) * symmetrySurfaceScale
             val bi = (hTotal * dx) / kThermal
 
-            // Falling-rate moisture availability phi_w = (M_s / M_crit)^2 below critical moisture
             val phiW = if (localMoistureFraction >= CRITICAL_MOISTURE_FRACTION) {
                 1.0
             } else {
                 (localMoistureFraction / CRITICAL_MOISTURE_FRACTION).pow(2.0).coerceIn(0.0, 1.0)
             }
 
-            // Lewis-analogy vapor pressure Deficit evaporative cooling flux [W/m^2]
             val evapCoolingTempDrop = if (surfTempC > env.ambientTempC + 5.0 && env.evapMultiplier > 0.0) {
-                // Tetens saturation vapor pressure difference approximation (kPa)
                 val pSatSurfKPa = 0.61078 * exp((17.27 * surfTempC) / (surfTempC + 237.3))
                 val pSatAmbKPa = 0.61078 * exp((17.27 * env.ambientTempC) / (env.ambientTempC + 237.3))
                 val rhAmbient = if (env.isInsulated) 0.88 else 0.45
                 val vaporDeficitKPa = (pSatSurfKPa - rhAmbient * pSatAmbKPa).coerceAtLeast(0.0)
 
-                // Mass transfer coefficient from Lewis relation h_m = h_c / (rho_air * cp_air * Le^(2/3))
                 val massFluxKgPerM2S = 6.2e-6 * env.hConvectiveWPerM2K *
                     env.evapMultiplier * phiW * vaporDeficitKPa * symmetrySurfaceScale
                 val qEvapWPerM2 = LATENT_HEAT_VAPORIZATION_J_PER_KG * massFluxKgPerM2S
 
-                // Update surface moisture inventory
-                localMoistureFraction = max(0.04, localMoistureFraction - (massFluxKgPerM2S * dt) / (choiProps.densityKgM3 * dx * 4.0))
+                localMoistureFraction = max(
+                    0.04,
+                    localMoistureFraction - (massFluxKgPerM2S * dt) / (choiProps.densityKgM3 * dx * 4.0)
+                )
 
-                // Convert surface heat flux sink into nodal temperature decrement over dt
                 ((2.0 * qEvapWPerM2 * dt) / (rhoCp * dx)).coerceAtMost(1.8)
             } else {
                 0.0
@@ -466,7 +552,6 @@ class CarryoverPredictor {
             }
         }
 
-        val initialCoreC = profile.first()
         val predictedRise = (peakCoreTemp - initialCoreC).coerceAtLeast(0.0)
         val pullTempC = targetTempC - predictedRise
 
@@ -479,10 +564,6 @@ class CarryoverPredictor {
         )
     }
 
-    /**
-     * Runs a Crank-Nicolson TDMA resting simulation from an arbitrary internal temperature profile
-     * and returns the peak resting core temperature.
-     */
     fun predictPeakCoreTemp(
         profile: DoubleArray,
         radiusMeters: Double,
@@ -491,7 +572,8 @@ class CarryoverPredictor {
         isWrapped: Boolean,
         meatType: MeatType = MeatType.BEEF,
         restingEnvironment: RestingEnvironment? = null,
-        surfaceMoisturePhi: Double = 0.75
+        surfaceMoisturePhi: Double = 0.75,
+        geometryShapeFactor: Int = 1
     ): Double {
         val env = restingEnvironment ?: if (isWrapped) {
             RestingEnvironment.TIGHT_FOIL
@@ -504,7 +586,8 @@ class CarryoverPredictor {
             alpha = alpha,
             meatType = meatType,
             restingEnvironment = env,
-            surfaceMoisturePhi = surfaceMoisturePhi
+            surfaceMoisturePhi = surfaceMoisturePhi,
+            geometryShapeFactor = geometryShapeFactor
         ).peakCoreTempC
     }
 
@@ -517,7 +600,8 @@ class CarryoverPredictor {
         isWrapped: Boolean,
         customAlpha: Double? = null,
         restingEnvironment: RestingEnvironment? = null,
-        surfaceMoisturePhi: Double = 0.75
+        surfaceMoisturePhi: Double = 0.75,
+        geometryShapeFactor: Int = 1
     ): Double {
         if (coreIndex < 0 || surfaceIndex > 7 || coreIndex >= surfaceIndex) {
             return targetTemp
@@ -540,7 +624,8 @@ class CarryoverPredictor {
             meatType = meatType,
             restingEnvironment = env,
             surfaceMoisturePhi = surfaceMoisturePhi,
-            targetTempC = targetTemp
+            targetTempC = targetTemp,
+            geometryShapeFactor = geometryShapeFactor
         ).pullTempC
     }
 }

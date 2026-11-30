@@ -1,31 +1,3 @@
-/*
- * Project: Combustion Inc. Android Example
- * File: DetailsViewModel.kt
- * Author: https://github.com/miwright2
- *
- * MIT License
- *
- * Copyright (c) 2022. Combustion Inc.
- *
- * Permission is hereby granted, free of charge, to any person obtaining a copy
- * of this software and associated documentation files (the "Software"), to deal
- * in the Software without restriction, including without limitation the rights
- * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- * copies of the Software, and to permit persons to whom the Software is
- * furnished to do so, subject to the following conditions:
- *
- * The above copyright notice and this permission notice shall be included in all
- * copies or substantial portions of the Software.
- *
- * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- * SOFTWARE.
- */
-
 package inc.combustion.example.details
 
 import android.util.Log
@@ -35,13 +7,21 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import inc.combustion.example.BuildConfig
+import inc.combustion.example.CarryoverPredictionResult
+import inc.combustion.example.CarryoverPredictor
 import inc.combustion.example.LOG_TAG
 import inc.combustion.example.components.ProbeState
+import inc.combustion.example.components.ThermalDoseIntegrator
 import inc.combustion.framework.service.*
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import java.util.*
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.max
 
 class DetailsViewModel (
     val serialNumber: String,
@@ -72,7 +52,6 @@ class DetailsViewModel (
 
                 updateProbeState(it)
 
-                // If user set a target while probe was advertising/connecting, send it once connected
                 if (it.connectionState == DeviceConnectionState.CONNECTED) {
                     pendingTargetTemperatureC?.let { pendingC ->
                         pendingTargetTemperatureC = null
@@ -129,73 +108,49 @@ class DetailsViewModel (
         }
     }
 
-    /**
-     * ViewModel processing of Bluetooth Button click from the Card composable on the DevicesScreen
-     *
-     * @see ProbeState
-     */
     fun toggleConnection() {
         when (probeState.connectionState.value) {
-            ProbeState.ConnectionState.ADVERTISING_CONNECTABLE -> {
-                deviceManager.connect(serialNumber)
-            }
-            ProbeState.ConnectionState.CONNECTED -> {
-                deviceManager.disconnect(serialNumber)
-            }
-            // Otherwise, we cannot change the Connect State of the device.
-            else -> {
-                Log.d(
-                    LOG_TAG,
-                    "No toggle action $serialNumber is ${probeState.connectionState.value}"
-                )
-            }
+            ProbeState.ConnectionState.ADVERTISING_CONNECTABLE -> deviceManager.connect(serialNumber)
+            ProbeState.ConnectionState.CONNECTED -> deviceManager.disconnect(serialNumber)
+            else -> Log.d(LOG_TAG, "No toggle action $serialNumber is ${probeState.connectionState.value}")
         }
     }
 
-    /**
-     * ViewModel processing a color choice for a probe
-     *
-     * @param color new color value for probe
-     *
-     * @see ProbeState
-     * @see ProbeColor
-     */
     fun setProbeColor(color: ProbeColor) {
         deviceManager.setProbeColor(serialNumber, color) {
-            if(!it) {
-                Log.e(LOG_TAG, "Failed to set probe color ($serialNumber)")
-            }
+            if (!it) Log.e(LOG_TAG, "Failed to set probe color ($serialNumber)")
         }
     }
 
-    /**
-     * ViewModel processing a id choice for a probe
-     *
-     * @param id new id value for probe
-     *
-     * @see ProbeState
-     * @see ProbeID
-     */
     fun setProbeID(id: ProbeID) {
         deviceManager.setProbeID(serialNumber, id) {
-            if(!it) {
-                Log.e(LOG_TAG, "Failed to set probe ID ($serialNumber)")
-            }
+            if (!it) Log.e(LOG_TAG, "Failed to set probe ID ($serialNumber)")
         }
     }
 
-    /**
-     * Gets the probe data as a shareable CSV file enriched with Glide Path & Crank-Nicolson metrics.
-     *
-     * @return first: suggested file name, second: csv data.
-     */
+    private fun fitTauSeconds(samples: List<Pair<Double, Double>>): Double? {
+        if (samples.size < 6) return null
+        val window = samples.takeLast(12)
+        val n = window.size.toDouble()
+        var sumX = 0.0; var sumY = 0.0; var sumXX = 0.0; var sumXY = 0.0
+        for ((x, rate) in window) {
+            if (rate <= 0.002) continue
+            val y = ln(rate)
+            sumX += x; sumY += y; sumXX += x * x; sumXY += x * y
+        }
+        val denom = n * sumXX - sumX * sumX
+        if (abs(denom) < 1e-6) return null
+        val slope = (n * sumXY - sumX * sumY) / denom
+        return if (slope < -0.003) -1.0 / slope else null
+    }
+
     fun getShareData(): Pair<String, String> {
         val appVersionName = "${BuildConfig.APPLICATION_ID} ${BuildConfig.VERSION_NAME} ${BuildConfig.BUILD_TYPE}"
         val probe = deviceManager.probe(probeState.serialNumber)
         val logs = deviceManager.exportLogsForDevice(probeState.serialNumber)?.takeIf { it.isNotEmpty() }
             ?: probeData.toList()
 
-        val csvVersion = 4
+        val csvVersion = 5
         val sb = StringBuilder()
         val serial = probe?.serialNumber ?: probeState.serialNumber
         val firmwareVersion = probe?.fwVersion?.toString() ?: probeState.firmwareVersion.value ?: "UNKNOWN"
@@ -213,7 +168,6 @@ class DetailsViewModel (
         val currentAlpha = probeState.effectiveDiffusivityState.value
         val effectiveTargetC = probeState.getEffectiveTargetTempC()
 
-        // Header metadata (standard + Glide Path V5 physics parameters)
         sb.appendLine("Combustion Inc. Probe Data")
         sb.appendLine("App: $appVersionName")
         sb.appendLine("CSV version: $csvVersion")
@@ -225,6 +179,7 @@ class DetailsViewModel (
         sb.appendLine("Created: $createdDateTime")
         sb.appendLine("Glide Path Meat Type: ${meatType.name} (${meatType.displayName})")
         sb.appendLine("Resting Environment Preset: ${restingEnv.name} (${restingEnv.displayName})")
+        sb.appendLine("Solver Mode: ${probeState.solverModeLabel.value}")
         sb.appendLine("Wrapped / Insulated: $isWrapped")
         sb.appendLine(String.format(Locale.US, "Calibrated Effective Diffusivity (m2/s): %.4e", currentAlpha))
         sb.appendLine(String.format(Locale.US, "Surface Moisture Factor (phi_w): %.3f", probeState.surfaceMoisturePhiState.value))
@@ -241,18 +196,16 @@ class DetailsViewModel (
         sb.appendLine(String.format(Locale.US, "Arrhenius Collagen Conversion (%%): %.2f", probeState.collagenConversionPct.value))
         sb.appendLine()
 
-        // Column headers (Standard 23 + 6 V4 Glide Path columns + 7 V5 Physics columns)
         sb.appendLine(
             "Timestamp,SessionID,SequenceNumber,T1,T2,T3,T4,T5,T6,T7,T8," +
                 "VirtualCoreTemperature,VirtualSurfaceTemperature,VirtualAmbientTemperature," +
                 "EstimatedCoreTemperature,PredictionSetPoint,VirtualCoreSensor,VirtualSurfaceSensor," +
                 "VirtualAmbientSensor,PredictionState,PredictionMode,PredictionType,PredictionValueSeconds," +
                 "MeatType,IsWrapped,EffectiveDiffusivity_m2s,PredictedRestingPeakCoreC,PredictedCarryoverRiseC,SuggestedPullTempC," +
-                "RestingEnvironment,TimeToPeakMin,SurfaceMoisturePhi,PasteurizationLiveLog10,PasteurizationProjectedRestLog10,CollagenConversionPct,FlipOrLidEvent"
+                "RestingEnvironment,TimeToPeakMin,SurfaceMoisturePhi,PasteurizationLiveLog10,PasteurizationProjectedRestLog10,CollagenConversionPct,FlipOrLidEvent,SolverMode"
         )
 
-        val predictor = inc.combustion.example.CarryoverPredictor()
-        val sensorSpacingMeters = 0.006
+        val predictor = CarryoverPredictor()
 
         if (logs.isNotEmpty()) {
             val startTime = logs.first().timestamp.time
@@ -263,6 +216,20 @@ class DetailsViewModel (
             var runningIntactCollagen = 1.0
             var prevTemps: DoubleArray? = null
             var prevTimestampMs = startTime
+            var prevCoreC: Double? = null
+            var prevAmbC: Double? = null
+            var dCoreEma = 0.0
+            var heatOnsetMs: Long? = null
+            var heatOnsetCoreC: Double? = null
+            var tLagSec: Double? = null
+            var inRest = false
+            var negAmbStreak = 0
+            var restStartMs = 0L
+            var peakInRest = 0.0
+            var coolStreak = 0
+            var dCorePull = 0.01
+            var lAtPull = 0.014
+            val restSamples = ArrayList<Pair<Double, Double>>()
 
             logs.forEach { dataPoint ->
                 val timestamp = dataPoint.timestamp.time
@@ -272,6 +239,65 @@ class DetailsViewModel (
 
                 val coreIdx = dataPoint.virtualCoreSensor.ordinal.coerceIn(0, 6)
                 val surfIdx = (dataPoint.virtualSurfaceSensor.ordinal + 3).coerceIn(coreIdx + 1, 7)
+                val coreTempC = dataPoint.virtualCoreTemperature
+                val surfTempC = dataPoint.virtualSurfaceTemperature
+                val ambTempC = dataPoint.virtualAmbientTemperature
+
+                val dCoreRaw = prevCoreC?.let { (coreTempC - it) / dtSec } ?: 0.0
+                val dAmbRaw = prevAmbC?.let { (ambTempC - it) / dtSec } ?: 0.0
+                dCoreEma = if (prevCoreC == null) 0.0 else 0.40 * dCoreRaw + 0.60 * dCoreEma
+
+                if (heatOnsetMs == null && ambTempC > 28.0 && dAmbRaw > 0.12) {
+                    heatOnsetMs = timestamp
+                    heatOnsetCoreC = coreTempC
+                }
+                if (heatOnsetMs != null && heatOnsetCoreC != null && tLagSec == null && coreTempC >= heatOnsetCoreC!! + 1.0) {
+                    tLagSec = ((timestamp - heatOnsetMs!!) / 1000.0).coerceIn(20.0, 900.0)
+                }
+
+                val vAxial = predictor.computeAxialConductionRateCPerS(rawVals, coreIdx, runningAlpha)
+                val vPerp = (dCoreEma - vAxial).coerceAtLeast(0.0)
+                val isOrtho = (dCoreEma > 0.015) && (dCoreEma > 2.0 * max(vAxial, 0.003))
+
+                var rowEvent = "Steady Heat"
+                if (!inRest && coreTempC > 35.0 && dAmbRaw < -0.15) {
+                    negAmbStreak++
+                    if (negAmbStreak >= 2) {
+                        inRest = true
+                        restStartMs = timestamp
+                        peakInRest = coreTempC
+                        coolStreak = 0
+                        dCorePull = max(dCoreEma, 0.01)
+                        lAtPull = predictor.buildOrthogonalSlabProfile(
+                            coreTempC, max(vPerp, dCoreEma * 0.85), tLagSec, runningAlpha
+                        ).halfThicknessMeters
+                        restSamples.clear()
+                        rowEvent = "Removed / Resting"
+                    }
+                } else if (!inRest) {
+                    negAmbStreak = 0
+                    if (dAmbRaw < -0.35) rowEvent = "Lid Opened"
+                } else {
+                    if (dAmbRaw > 0.25 && ambTempC > surfTempC + 25.0) {
+                        inRest = false
+                        negAmbStreak = 0
+                        coolStreak = 0
+                        rowEvent = "Returned to Heat"
+                    } else {
+                        if (coreTempC > peakInRest) {
+                            peakInRest = coreTempC
+                            coolStreak = 0
+                        } else if (dCoreRaw <= 0.0) {
+                            coolStreak++
+                        }
+                        val tRestSec = ((timestamp - restStartMs) / 1000.0).coerceAtLeast(0.0)
+                        if (dCoreEma > 0.003) {
+                            restSamples.add(tRestSec to dCoreEma)
+                            if (restSamples.size > 24) restSamples.removeAt(0)
+                        }
+                        rowEvent = if (coolStreak >= 3 && coreTempC <= peakInRest) "Post-Peak Cooling" else "Removed / Resting"
+                    }
+                }
 
                 val estimatedAlpha = predictor.estimateEffectiveDiffusivity(
                     currentTemps = rawVals,
@@ -280,17 +306,20 @@ class DetailsViewModel (
                     coreIndex = coreIdx,
                     surfaceIndex = surfIdx,
                     baseDiffusivity = meatType.diffusivity,
-                    meatType = meatType
+                    meatType = meatType,
+                    isOrthogonalHeating = isOrtho || inRest
                 )
                 runningAlpha = 0.25 * estimatedAlpha + 0.75 * runningAlpha
 
-                val coreTempC = dataPoint.virtualCoreTemperature
-                val surfTempC = dataPoint.virtualSurfaceTemperature
-                val ambTempC = dataPoint.virtualAmbientTemperature
+                val effSurfForPhi = if (isOrtho) {
+                    max(surfTempC, predictor.buildOrthogonalSlabProfile(coreTempC, vPerp, tLagSec, runningAlpha).estimatedSurfaceTempC)
+                } else {
+                    surfTempC
+                }
                 val subSurfTempC = rawVals.getOrElse((surfIdx - 1).coerceAtLeast(0)) { surfTempC }
 
                 runningPhi = predictor.estimateSurfaceMoisturePhi(
-                    surfaceTempC = surfTempC,
+                    surfaceTempC = effSurfForPhi,
                     subSurfaceTempC = subSurfTempC,
                     ambientTempC = ambTempC,
                     previousPhi = runningPhi,
@@ -298,69 +327,114 @@ class DetailsViewModel (
                     isWrapped = isWrapped
                 )
 
-                if (coreTempC in 10.0..54.44) {
-                    runningComeUpMin += dtSec / 60.0
-                }
+                if (coreTempC in 10.0..54.44) runningComeUpMin += dtSec / 60.0
                 val slowComeUpPenalty = runningComeUpMin > 120.0
                 runningLiveLog10 = (runningLiveLog10 +
-                    inc.combustion.example.components.ThermalDoseIntegrator.salmonellaLog10RatePerSecond(
-                        tempC = coreTempC,
-                        meatType = meatType,
-                        slowComeUpAdapted = slowComeUpPenalty
-                    ) * dtSec).coerceAtMost(15.0)
+                    ThermalDoseIntegrator.salmonellaLog10RatePerSecond(coreTempC, meatType, slowComeUpPenalty) * dtSec).coerceAtMost(15.0)
 
-                val meanMeatTempC = 0.6 * coreTempC + 0.4 * surfTempC
-                val kColl = inc.combustion.example.components.ThermalDoseIntegrator.collagenHydrolysisRatePerSecond(meanMeatTempC)
-                if (kColl > 0.0) {
-                    runningIntactCollagen *= kotlin.math.exp(-kColl * dtSec)
-                }
+                val kColl = ThermalDoseIntegrator.collagenHydrolysisRatePerSecond(0.6 * coreTempC + 0.4 * effSurfForPhi)
+                if (kColl > 0.0) runningIntactCollagen *= exp(-kColl * dtSec)
                 val rowCollagenPct = ((1.0 - runningIntactCollagen) * 100.0).coerceIn(0.0, 100.0)
 
-                prevTemps = DoubleArray(8) { idx -> rawVals.getOrElse(idx) { 0.0 } }
-                prevTimestampMs = timestamp
-
-                val spanCount = surfIdx - coreIdx + 1
-                val activeProfile = DoubleArray(spanCount) { idx -> rawVals.getOrElse(coreIdx + idx) { 0.0 } }
-                val radiusMeters = (surfIdx - coreIdx) * sensorSpacingMeters
                 val rowTargetC = if (dataPoint.predictionSetPointTemperature > 0.0) {
                     dataPoint.predictionSetPointTemperature
                 } else {
                     effectiveTargetC
                 }
 
-                val restingResult = predictor.predictRestingTrajectory(
-                    profile = activeProfile,
-                    radiusMeters = radiusMeters,
-                    alpha = runningAlpha,
-                    meatType = meatType,
-                    restingEnvironment = restingEnv,
-                    surfaceMoisturePhi = runningPhi,
-                    targetTempC = rowTargetC
-                )
+                val rowMode: String
+                val restingResult: CarryoverPredictionResult = when {
+                    coreTempC < 25.0 && surfTempC <= restingEnv.ambientTempC + 2.0 && dCoreEma < 0.015 -> {
+                        rowMode = "COLD"
+                        CarryoverPredictionResult(coreTempC, 0.0, rowTargetC, doubleArrayOf(coreTempC), 2.0)
+                    }
+                    inRest && coolStreak >= 3 && coreTempC <= peakInRest -> {
+                        rowMode = "POST_PEAK"
+                        CarryoverPredictionResult(coreTempC, 0.0, rowTargetC, doubleArrayOf(coreTempC), 2.0)
+                    }
+                    inRest -> {
+                        rowMode = "REST_LIVE"
+                        val slab = predictor.buildOrthogonalSlabProfile(
+                            coreTempC, max(vPerp, dCoreEma * 0.85), tLagSec, runningAlpha, fixedHalfThicknessMeters = lAtPull
+                        )
+                        val cnRes = predictor.predictRestingTrajectory(
+                            profile = slab.profileC,
+                            radiusMeters = lAtPull,
+                            alpha = runningAlpha,
+                            meatType = meatType,
+                            restingEnvironment = restingEnv,
+                            surfaceMoisturePhi = runningPhi,
+                            targetTempC = rowTargetC,
+                            geometryShapeFactor = 0
+                        )
+                        val tRestSec = ((timestamp - restStartMs) / 1000.0).coerceAtLeast(0.0)
+                        val tauPrior = max(25.0, 0.65 * lAtPull * lAtPull / (PI * PI * max(8.0e-8, runningAlpha)))
+                        if (restSamples.size >= 6 && tRestSec >= 35.0 && dCoreEma < 0.78 * dCorePull && dCoreEma > 0.002) {
+                            val tauFit = (fitTauSeconds(restSamples) ?: tauPrior).coerceIn(0.5 * tauPrior, 1.5 * tauPrior)
+                            val expPk = coreTempC + dCoreEma * tauFit
+                            val expTpk = max(6.0, tauFit * ln(max(1.05, dCoreEma / 0.004)))
+                            val pk = 0.75 * expPk + 0.25 * cnRes.peakCoreTempC
+                            val tpk = 0.75 * expTpk + 0.25 * cnRes.timeToPeakSeconds
+                            CarryoverPredictionResult(pk, tpk, rowTargetC - (pk - coreTempC).coerceAtLeast(0.0), cnRes.restingCoreTrajectoryC, cnRes.dtStepSeconds)
+                        } else {
+                            cnRes
+                        }
+                    }
+                    isOrtho -> {
+                        rowMode = "ORTHO_SLAB"
+                        val slab = predictor.buildOrthogonalSlabProfile(coreTempC, vPerp, tLagSec, runningAlpha)
+                        predictor.predictRestingTrajectory(
+                            profile = slab.profileC,
+                            radiusMeters = slab.halfThicknessMeters,
+                            alpha = runningAlpha,
+                            meatType = meatType,
+                            restingEnvironment = restingEnv,
+                            surfaceMoisturePhi = runningPhi,
+                            targetTempC = rowTargetC,
+                            geometryShapeFactor = 0
+                        )
+                    }
+                    else -> {
+                        rowMode = "AXIAL_1D"
+                        val spanCount = surfIdx - coreIdx + 1
+                        val activeProfile = DoubleArray(spanCount) { idx -> rawVals.getOrElse(coreIdx + idx) { 0.0 } }
+                        predictor.predictRestingTrajectory(
+                            profile = activeProfile,
+                            radiusMeters = max(0.012, (surfIdx - coreIdx) * CarryoverPredictor.SENSOR_SPACING_METERS),
+                            alpha = runningAlpha,
+                            meatType = meatType,
+                            restingEnvironment = restingEnv,
+                            surfaceMoisturePhi = runningPhi,
+                            targetTempC = rowTargetC,
+                            geometryShapeFactor = 1
+                        )
+                    }
+                }
+
+                prevTemps = DoubleArray(8) { idx -> rawVals.getOrElse(idx) { 0.0 } }
+                prevTimestampMs = timestamp
+                prevCoreC = coreTempC
+                prevAmbC = ambTempC
+
                 val peakCoreC = restingResult.peakCoreTempC
                 val carryoverRiseC = (peakCoreC - coreTempC).coerceAtLeast(0.0)
                 val suggestedPullC = restingResult.pullTempC
                 val timeToPeakMin = restingResult.timeToPeakSeconds / 60.0
-                val restLog10Add = inc.combustion.example.components.ThermalDoseIntegrator.integrateTrajectorySalmonellaLog10(
-                    trajectoryC = restingResult.restingCoreTrajectoryC,
-                    dtSeconds = restingResult.dtStepSeconds,
-                    meatType = meatType,
-                    slowComeUpAdapted = slowComeUpPenalty
+                val restLog10Add = ThermalDoseIntegrator.integrateTrajectorySalmonellaLog10(
+                    restingResult.restingCoreTrajectoryC, restingResult.dtStepSeconds, meatType, slowComeUpPenalty
                 )
                 val projectedRestLog10 = (runningLiveLog10 + restLog10Add).coerceAtMost(15.0)
 
                 sb.appendLine(
                     String.format(
                         Locale.US,
-                        "%.3f,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%s,%s,%s,%s,%s,%s,%d,%s,%b,%.4e,%.2f,%.2f,%.2f,%s,%.2f,%.3f,%.2f,%.2f,%.2f,%s",
+                        "%.3f,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%s,%s,%s,%s,%s,%s,%d,%s,%b,%.4e,%.2f,%.2f,%.2f,%s,%.2f,%.3f,%.2f,%.2f,%.2f,%s,%s",
                         elapsed,
                         dataPoint.sessionId.toString(),
                         dataPoint.sequenceNumber.toString(),
                         rawVals[0], rawVals[1], rawVals[2], rawVals[3],
                         rawVals[4], rawVals[5], rawVals[6], rawVals[7],
-                        dataPoint.virtualCoreTemperature,
-                        dataPoint.virtualSurfaceTemperature,
-                        dataPoint.virtualAmbientTemperature,
+                        coreTempC, surfTempC, ambTempC,
                         dataPoint.estimatedCoreTemperature,
                         dataPoint.predictionSetPointTemperature,
                         dataPoint.virtualCoreSensor.toString(),
@@ -370,50 +444,25 @@ class DetailsViewModel (
                         dataPoint.predictionMode.toString(),
                         dataPoint.predictionType.toString(),
                         dataPoint.predictionValueSeconds.toInt(),
-                        meatType.name,
-                        isWrapped,
-                        runningAlpha,
-                        peakCoreC,
-                        carryoverRiseC,
-                        suggestedPullC,
-                        restingEnv.name,
-                        timeToPeakMin,
-                        runningPhi,
-                        runningLiveLog10,
-                        projectedRestLog10,
-                        rowCollagenPct,
-                        probeState.lastFlipOrLidEvent.value
+                        meatType.name, isWrapped, runningAlpha,
+                        peakCoreC, carryoverRiseC, suggestedPullC,
+                        restingEnv.name, timeToPeakMin, runningPhi,
+                        runningLiveLog10, projectedRestLog10, rowCollagenPct,
+                        rowEvent, rowMode
                     )
                 )
             }
         } else {
-            // Live snapshot fallback when historical logs have not finished downloading
             val temps = probeState.temperaturesCelsius.toList()
-            val coreIdx = probeState.coreIndexState.value.coerceIn(0, 6)
-            val surfIdx = probeState.surfaceIndexState.value.coerceIn(coreIdx + 1, 7)
-            val spanCount = surfIdx - coreIdx + 1
-            val activeProfile = DoubleArray(spanCount) { idx -> temps.getOrElse(coreIdx + idx) { 0.0 } }
-            val radiusMeters = (surfIdx - coreIdx) * sensorSpacingMeters
-
-            val restingResult = predictor.predictRestingTrajectory(
-                profile = activeProfile,
-                radiusMeters = radiusMeters,
-                alpha = currentAlpha,
-                meatType = meatType,
-                restingEnvironment = restingEnv,
-                surfaceMoisturePhi = probeState.surfaceMoisturePhiState.value,
-                targetTempC = effectiveTargetC
-            )
-            val peakCoreC = restingResult.peakCoreTempC
             val coreTempC = probeState.rawCoreTemperatureC.value
+            val peakCoreC = probeState.rawPredictedRestingPeakC.value.takeIf { it > 0.0 } ?: coreTempC
             val carryoverRiseC = (peakCoreC - coreTempC).coerceAtLeast(0.0)
-            val suggestedPullC = restingResult.pullTempC
-            val timeToPeakMin = restingResult.timeToPeakSeconds / 60.0
+            val suggestedPullC = effectiveTargetC - carryoverRiseC
 
             sb.appendLine(
                 String.format(
                     Locale.US,
-                    "%.3f,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%s,%s,%s,%s,%s,%s,%d,%s,%b,%.4e,%.2f,%.2f,%.2f,%s,%.2f,%.3f,%.2f,%.2f,%.2f,%s",
+                    "%.3f,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%s,%s,%s,%s,%s,%s,%d,%s,%b,%.4e,%.2f,%.2f,%.2f,%s,%.2f,%.3f,%.2f,%.2f,%.2f,%s,%s",
                     0.0f,
                     probe?.sessionInfo?.sessionID?.toString() ?: "LIVE",
                     probe?.maxSequenceNumber?.toString() ?: "0",
@@ -431,19 +480,12 @@ class DetailsViewModel (
                     probeState.predictionMode.value.ifEmpty { "NONE" },
                     probeState.predictionType.value.ifEmpty { "NONE" },
                     probe?.predictionSeconds?.toInt() ?: 0,
-                    meatType.name,
-                    isWrapped,
-                    currentAlpha,
-                    peakCoreC,
-                    carryoverRiseC,
-                    suggestedPullC,
-                    restingEnv.name,
-                    timeToPeakMin,
-                    probeState.surfaceMoisturePhiState.value,
-                    probeState.livePasteurizationLog10.value,
-                    probeState.projectedRestPasteurizationLog10.value,
+                    meatType.name, isWrapped, currentAlpha,
+                    peakCoreC, carryoverRiseC, suggestedPullC,
+                    restingEnv.name, probeState.rawTimeToPeakMinutes.value, probeState.surfaceMoisturePhiState.value,
+                    probeState.livePasteurizationLog10.value, probeState.projectedRestPasteurizationLog10.value,
                     probeState.collagenConversionPct.value,
-                    probeState.lastFlipOrLidEvent.value
+                    probeState.lastFlipOrLidEvent.value, probeState.solverModeLabel.value
                 )
             )
         }
@@ -454,20 +496,12 @@ class DetailsViewModel (
         return recommendedFileName to sb.toString()
     }
 
-    /**
-     * Sets the prediction mode to removal with the input setpoint.
-     *
-     * @param removalTemperatureC The target removal temperature in Celsius.
-     */
     fun setRemovalPrediction(removalTemperatureC: Double) {
         probeState.applyUserTargetTemperatureC(removalTemperatureC)
-
         when (probeState.connectionState.value) {
             ProbeState.ConnectionState.CONNECTED -> {
                 deviceManager.setRemovalPrediction(serialNumber, removalTemperatureC) {
-                    if (!it) {
-                        Log.e(LOG_TAG, "Failed to set removal prediction to $removalTemperatureC ($serialNumber)")
-                    }
+                    if (!it) Log.e(LOG_TAG, "Failed to set removal prediction to $removalTemperatureC ($serialNumber)")
                 }
             }
             ProbeState.ConnectionState.ADVERTISING_CONNECTABLE -> {
@@ -477,36 +511,22 @@ class DetailsViewModel (
             else -> {
                 pendingTargetTemperatureC = removalTemperatureC
                 deviceManager.setRemovalPrediction(serialNumber, removalTemperatureC) {
-                    if (!it) {
-                        Log.d(LOG_TAG, "Target $removalTemperatureC saved locally; awaiting probe connection ($serialNumber)")
-                    }
+                    if (!it) Log.d(LOG_TAG, "Target $removalTemperatureC saved locally ($serialNumber)")
                 }
             }
         }
     }
 
-    /**
-     * Cancels the prediction if one is active.
-     */
     fun cancelPrediction() {
         pendingTargetTemperatureC = null
         probeState.clearUserTargetTemperature()
         deviceManager.cancelPrediction(serialNumber) {
-            if (!it) {
-                Log.e(LOG_TAG, "Failed to cancel prediction ($serialNumber)")
-            }
+            if (!it) Log.e(LOG_TAG, "Failed to cancel prediction ($serialNumber)")
         }
     }
 
-    /**
-     * Updates the current value of the ProbeState with what is represented by the framework.
-     *
-     * @param probe Probe data object from the service.  If null, attempts to get the current
-     * value from the probe.
-     */
     private fun updateProbeState(probe: Probe?) {
         val recordCount = deviceManager.recordsDownloaded(serialNumber)
-
         (probe ?: deviceManager.probe(serialNumber))?.let {
             probeState.updateProbeState(it, recordCount)
         }
