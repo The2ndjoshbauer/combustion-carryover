@@ -129,19 +129,36 @@ class DetailsViewModel (
     }
 
     private fun fitTauSeconds(samples: List<Pair<Double, Double>>): Double? {
-        if (samples.size < 6) return null
-        val window = samples.takeLast(12)
+        val window = samples.takeLast(24).filter { it.second > 0.001 }
+        if (window.size < 8) return null
         val n = window.size.toDouble()
         var sumX = 0.0; var sumY = 0.0; var sumXX = 0.0; var sumXY = 0.0
         for ((x, rate) in window) {
-            if (rate <= 0.002) continue
             val y = ln(rate)
             sumX += x; sumY += y; sumXX += x * x; sumXY += x * y
         }
         val denom = n * sumXX - sumX * sumX
         if (abs(denom) < 1e-6) return null
         val slope = (n * sumXY - sumX * sumY) / denom
-        return if (slope < -0.003) -1.0 / slope else null
+        return if (slope < -0.0005) -1.0 / slope else null
+    }
+
+    private fun slidingSlope(window: ArrayList<Pair<Double, Double>>, tSec: Double, coreC: Double): Double {
+        window.add(tSec to coreC)
+        while (window.size > 1 && (tSec - window.first().first) > 25.0) window.removeAt(0)
+        val n = window.size
+        if (n < 2) return 0.0
+        val span = window.last().first - window.first().first
+        if (span < 1.0) return 0.0
+        if (n < 3 || span < 10.0) return (window.last().second - window.first().second) / span
+        val t0 = window.first().first
+        var sumX = 0.0; var sumY = 0.0; var sumXX = 0.0; var sumXY = 0.0
+        for ((t, y) in window) {
+            val x = t - t0
+            sumX += x; sumY += y; sumXX += x * x; sumXY += x * y
+        }
+        val denom = n * sumXX - sumX * sumX
+        return if (abs(denom) > 1e-6) (n * sumXY - sumX * sumY) / denom else 0.0
     }
 
     private fun selectBestAxialProfile(rawVals: List<Double>, coreIdx: Int, surfIdx: Int, coreC: Double): Pair<DoubleArray, Double> {
@@ -241,14 +258,19 @@ class DetailsViewModel (
             var prevAmbC: Double? = null
             var dCoreEma = 0.0
             var recentCookingAmbC = 23.0
+            var orthoActive = false
+            var orthoEnterStreak = 0
+            var orthoExitStreak = 0
             var inRest = false
             var negAmbStreak = 0
             var steadyHotStreak = 0
             var restStartMs = 0L
             var peakInRest = 0.0
             var coolStreak = 0
+            var flatRestSecs = 0.0
             var dCorePull = 0.01
             var lAtPull = 0.014
+            val coreWindow = ArrayList<Pair<Double, Double>>()
             val restSamples = ArrayList<Pair<Double, Double>>()
 
             logs.forEach { dataPoint ->
@@ -263,9 +285,8 @@ class DetailsViewModel (
                 val surfTempC = dataPoint.virtualSurfaceTemperature
                 val ambTempC = dataPoint.virtualAmbientTemperature
 
-                val dCoreRaw = prevCoreC?.let { (coreTempC - it) / dtSec } ?: 0.0
                 val dAmbRaw = prevAmbC?.let { (ambTempC - it) / dtSec } ?: 0.0
-                dCoreEma = if (prevCoreC == null) 0.0 else 0.40 * dCoreRaw + 0.60 * dCoreEma
+                dCoreEma = slidingSlope(coreWindow, elapsed.toDouble(), coreTempC)
                 if (!inRest) {
                     recentCookingAmbC = if (prevAmbC == null) ambTempC else 0.25 * ambTempC + 0.75 * recentCookingAmbC
                 }
@@ -278,7 +299,15 @@ class DetailsViewModel (
 
                 val vAxial = predictor.computeAxialConductionRateCPerS(rawVals, coreIdx, runningAlpha)
                 val vPerp = (dCoreEma - vAxial).coerceAtLeast(0.0)
-                val isOrtho = (dCoreEma > 0.015) && (dCoreEma > 2.0 * max(vAxial, 0.003))
+                val wantOrtho = (dCoreEma > 0.004) && (dCoreEma > 2.0 * max(vAxial, 0.0015)) && (ambTempC > coreTempC + 10.0)
+                if (wantOrtho) {
+                    orthoEnterStreak++; orthoExitStreak = 0
+                    if (orthoEnterStreak >= 3) orthoActive = true
+                } else {
+                    orthoExitStreak++; orthoEnterStreak = 0
+                    if (orthoExitStreak >= 5) orthoActive = false
+                }
+                val isOrtho = orthoActive
 
                 var rowEvent = "Steady Heat"
                 if (!inRest && coreTempC > 35.0 && dAmbRaw < -0.15) {
@@ -289,7 +318,8 @@ class DetailsViewModel (
                         steadyHotStreak = 0
                         peakInRest = coreTempC
                         coolStreak = 0
-                        dCorePull = max(dCoreEma, 0.01)
+                        flatRestSecs = 0.0
+                        dCorePull = max(dCoreEma, 0.005)
                         lAtPull = predictor.buildOrthogonalSlabProfile(
                             coreTempC = coreTempC,
                             vPerpCPerS = max(vPerp, dCoreEma * 0.85),
@@ -315,20 +345,23 @@ class DetailsViewModel (
                         negAmbStreak = 0
                         steadyHotStreak = 0
                         coolStreak = 0
+                        flatRestSecs = 0.0
                         rowEvent = "Steady Heat"
                     } else {
-                        if (coreTempC > peakInRest) {
+                        if (coreTempC > peakInRest + 0.02) {
                             peakInRest = coreTempC
                             coolStreak = 0
-                        } else if (dCoreRaw <= 0.0) {
-                            coolStreak++
+                            flatRestSecs = 0.0
+                        } else {
+                            if (coreTempC <= peakInRest - 0.10) coolStreak++ else coolStreak = 0
+                            if (dCoreEma <= 0.0005) flatRestSecs += dtSec else flatRestSecs = 0.0
                         }
                         val tRestSec = ((timestamp - restStartMs) / 1000.0).coerceAtLeast(0.0)
-                        if (dCoreEma > 0.003) {
+                        if (dCoreEma > 0.001) {
                             restSamples.add(tRestSec to dCoreEma)
-                            if (restSamples.size > 24) restSamples.removeAt(0)
+                            if (restSamples.size > 36) restSamples.removeAt(0)
                         }
-                        rowEvent = if (coolStreak >= 3 && coreTempC <= peakInRest) "Post-Peak Cooling" else "Removed / Resting"
+                        rowEvent = if (coolStreak >= 3 || flatRestSecs >= 60.0) "Post-Peak Cooling" else "Removed / Resting"
                     }
                 }
 
@@ -386,11 +419,11 @@ class DetailsViewModel (
 
                 val rowMode: String
                 val restingResult: CarryoverPredictionResult = when {
-                    coreTempC < 25.0 && surfTempC <= restingEnv.ambientTempC + 2.0 && dCoreEma < 0.015 -> {
+                    coreTempC < 25.0 && surfTempC <= restingEnv.ambientTempC + 2.0 && dCoreEma < 0.005 -> {
                         rowMode = "COLD"
                         CarryoverPredictionResult(coreTempC, 0.0, rowTargetC, doubleArrayOf(coreTempC), 2.0)
                     }
-                    inRest && coolStreak >= 3 && coreTempC <= peakInRest -> {
+                    inRest && (coolStreak >= 3 || flatRestSecs >= 60.0) -> {
                         rowMode = "POST_PEAK"
                         CarryoverPredictionResult(coreTempC, 0.0, rowTargetC, doubleArrayOf(coreTempC), 2.0)
                     }
@@ -415,11 +448,12 @@ class DetailsViewModel (
                             geometryShapeFactor = 0
                         )
                         val tRestSec = ((timestamp - restStartMs) / 1000.0).coerceAtLeast(0.0)
-                        val tauPrior = max(25.0, 0.65 * lAtPull * lAtPull / (PI * PI * max(8.0e-8, runningAlpha)))
-                        if (restSamples.size >= 6 && tRestSec >= 35.0 && dCoreEma < 0.78 * dCorePull && dCoreEma > 0.002) {
+                        val tauPrior = max(25.0, 0.72 * lAtPull * lAtPull / (PI * PI * max(8.0e-8, runningAlpha)))
+                        val minRestForFit = max(35.0, 0.25 * tauPrior)
+                        if (restSamples.size >= 8 && tRestSec >= minRestForFit && dCoreEma < 0.80 * dCorePull && dCoreEma > 0.001) {
                             val tauFit = (fitTauSeconds(restSamples) ?: tauPrior).coerceIn(0.5 * tauPrior, 1.5 * tauPrior)
                             val expPk = coreTempC + dCoreEma * tauFit
-                            val expTpk = max(6.0, tauFit * ln(max(1.05, dCoreEma / 0.004)))
+                            val expTpk = max(6.0, tauFit * ln(max(1.05, dCoreEma / 0.0015)))
                             val pk = 0.75 * expPk + 0.25 * cnRes.peakCoreTempC
                             val tpk = 0.75 * expTpk + 0.25 * cnRes.timeToPeakSeconds
                             CarryoverPredictionResult(pk, tpk, rowTargetC - (pk - coreTempC).coerceAtLeast(0.0), cnRes.restingCoreTrajectoryC, cnRes.dtStepSeconds)

@@ -66,13 +66,14 @@ class PhysicsPredictor {
         val drivingAmbientC: Double
         val hcActive: Double
 
-        if (isOrthogonalHeating && coreHeatingRateCPerS > 0.015) {
+        if (isOrthogonalHeating && coreHeatingRateCPerS > 0.004) {
             val slab = carryoverOracle.buildOrthogonalSlabProfile(
                 coreTempC = currentCoreC,
                 vPerpCPerS = coreHeatingRateCPerS * 0.90,
-                thermalLagSeconds = null,
                 alpha = alpha,
-                fixedHalfThicknessMeters = orthogonalHalfThicknessM.coerceIn(0.007, 0.035)
+                ambientTempC = ambientTempC,
+                maxInternalTempC = currentSurfC,
+                fixedHalfThicknessMeters = orthogonalHalfThicknessM.coerceIn(0.007, 0.055)
             )
             activeProfile = slab.profileC
             radiusMeters = slab.halfThicknessMeters

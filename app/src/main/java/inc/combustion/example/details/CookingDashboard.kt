@@ -60,27 +60,30 @@ fun CookingDashboard(
     onExportCsvClick: () -> Unit = {},
     onMeatSelected: (MeatType) -> Unit
 ) {
+    val selectedMeat = probeState.selectedMeatType.value
+    val v5Material = selectedMeat.toMeatMaterial()
+
+    val effectiveTargetC = probeState.getEffectiveTargetTempC()
+    val displayTargetTemp = probeState.toDisplayTemperature(effectiveTargetC).roundToInt()
+
     val predictedString = probeState.suggestedPullTemp.value
+    val solverMode = probeState.solverModeLabel.value
     var zoneDisplay = "---"
 
-    if (predictedString != "---") {
+    if (solverMode == "COLD") {
+        zoneDisplay = "Heating..."
+    } else if (predictedString != "---") {
         try {
             val centerVal = predictedString.toDouble()
             if (centerVal > 5.0) {
-                val minPull = (centerVal - 1.0).roundToInt()
-                val maxPull = (centerVal + 1.0).roundToInt()
+                val maxPull = minOf((centerVal + 1.0).roundToInt(), displayTargetTemp)
+                val minPull = minOf((centerVal - 1.0).roundToInt(), maxPull - 1)
                 zoneDisplay = "$minPull° – $maxPull°"
             }
         } catch (e: Exception) {
             zoneDisplay = "---"
         }
     }
-
-    val selectedMeat = probeState.selectedMeatType.value
-    val v5Material = selectedMeat.toMeatMaterial()
-
-    val effectiveTargetC = probeState.getEffectiveTargetTempC()
-    val displayTargetTemp = probeState.toDisplayTemperature(effectiveTargetC).roundToInt()
 
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -392,7 +395,7 @@ private fun PhysicsTelemetrySummaryPanel(probeState: ProbeState) {
             safetyBadgeColor = Combustion_Yellow
         }
         else -> {
-            safetyStatusLabel = String.format(Locale.US, "TARGET %.1f LOG", targetLog10)
+            safetyStatusLabel = String.format(Locale.US, "%.1f LOG", targetLog10)
             safetyBadgeColor = Color(0xFF90A4AE)
         }
     }
@@ -968,7 +971,7 @@ fun V4PredictionCard(
         if (isRestingMode) {
             predictionText = "RESTING MODE (Tracking Live Peak)"
             textColor = Combustion_Red
-        } else if (currentCoreTempC > 20.0 && ambientTempC > 20.0) {
+        } else if (currentCoreTempC > 0.0 && ambientTempC > 30.0) {
             predictionText = "Simulating Crank-Nicolson..."
 
             val seconds = predictor.predictSecondsToPull(
@@ -1019,7 +1022,7 @@ fun V4PredictionCard(
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(
-                text = "V5.1 ORACLE ($solverModeLabel • ${meatType.displayName} • ${restingEnvironment.shortLabel})",
+                text = "V5.2 ORACLE ($solverModeLabel • ${meatType.displayName} • ${restingEnvironment.shortLabel})",
                 style = MaterialTheme.typography.overline,
                 color = Color.DarkGray
             )

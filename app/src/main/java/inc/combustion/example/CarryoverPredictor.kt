@@ -266,15 +266,19 @@ class CarryoverPredictor {
         val safeAlpha = max(8.0e-8, alpha)
         val safeVPerp = max(1.0e-4, vPerpCPerS)
 
-        val ambientCoupledCap = min(96.0, ambientTempC * 0.92 + 5.0)
+        // Blend wet-bulb oven ceiling (low flux roasts) -> dry-sear ceiling (fast pan/grill sears)
+        val fluxWeight = ((safeVPerp - 0.015) / 0.060).coerceIn(0.0, 1.0)
+        val ovenWetCap = min(88.0, ambientTempC * 0.68 + 6.0)
+        val searDryCap = min(96.0, ambientTempC * 0.90 + 5.0)
+        val blendedAmbCap = (1.0 - fluxWeight) * ovenWetCap + fluxWeight * searDryCap
         val crustCapC = min(
-            98.0,
-            max(coreTempC + 6.0, max(maxInternalTempC + 2.0, ambientCoupledCap))
+            96.0,
+            max(coreTempC + 6.0, max(maxInternalTempC + 2.0, blendedAmbCap))
         )
 
         val halfThicknessM = fixedHalfThicknessMeters ?: sqrt(
             ((PI * PI) / 4.0) * safeAlpha * max(6.0, crustCapC - coreTempC) / safeVPerp
-        ).coerceIn(0.007, 0.025)
+        ).coerceIn(0.007, 0.055)
 
         val numPts = 15
         val deltaT = (4.0 * halfThicknessM * halfThicknessM / (PI * PI * safeAlpha)) * safeVPerp
@@ -423,7 +427,7 @@ class CarryoverPredictor {
         val dx = max(0.0005, radiusMeters / (NUM_NODES - 1))
         val dt = 2.0
         val last = NUM_NODES - 1
-        val maxSteps = 1200
+        val maxSteps = 1800
         val m = geometryShapeFactor.coerceIn(0, 2)
 
         var peakCoreTemp = grid[0]

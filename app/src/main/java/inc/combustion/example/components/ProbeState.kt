@@ -183,13 +183,17 @@ data class ProbeState(
     private var recentCookingAmbientC: Double = 23.0
     private var dCoreEmaCPerS: Double = 0.0
     private var vPerpCPerS: Double = 0.0
+    private var orthoEnterStreak: Int = 0
+    private var orthoExitStreak: Int = 0
     private var negAmbDropStreak: Int = 0
     private var steadyHotInRestStreak: Int = 0
     private var restStartTimestampMs: Long? = null
     private var peakSeenInRestC: Double = 0.0
     private var coolingStreakInRest: Int = 0
+    private var flatRestSeconds: Double = 0.0
     private var dCoreAtPullCPerS: Double = 0.01
     private var halfThicknessAtPullM: Double = 0.014
+    private val coreSlopeWindow = ArrayList<Pair<Double, Double>>()
     private val restDecaySamples = ArrayList<Pair<Double, Double>>()
 
     val isUploading = mutableStateOf(false)
@@ -225,6 +229,28 @@ data class ProbeState(
         setPointTemperature.value = ""
         predictionMode.value = ProbePredictionMode.NONE.toString()
         recalculateCarryover()
+    }
+
+    private fun computeSlidingSlopeCPerS(nowSec: Double, coreC: Double): Double {
+        coreSlopeWindow.add(nowSec to coreC)
+        while (coreSlopeWindow.size > 1 && (nowSec - coreSlopeWindow.first().first) > 25.0) {
+            coreSlopeWindow.removeAt(0)
+        }
+        val n = coreSlopeWindow.size
+        if (n < 2) return 0.0
+        val span = coreSlopeWindow.last().first - coreSlopeWindow.first().first
+        if (span < 1.0) return 0.0
+        if (n < 3 || span < 10.0) {
+            return (coreSlopeWindow.last().second - coreSlopeWindow.first().second) / span
+        }
+        val t0 = coreSlopeWindow.first().first
+        var sumX = 0.0; var sumY = 0.0; var sumXX = 0.0; var sumXY = 0.0
+        for ((t, y) in coreSlopeWindow) {
+            val x = t - t0
+            sumX += x; sumY += y; sumXX += x * x; sumXY += x * y
+        }
+        val denom = n * sumXX - sumX * sumX
+        return if (abs(denom) > 1e-6) (n * sumXY - sumX * sumY) / denom else 0.0
     }
 
     private fun maxInternalTempC(fallbackC: Double): Double {
@@ -313,9 +339,8 @@ data class ProbeState(
 
             val dAmbRaw = previousRawAmbC?.let { (ambC - it) / dtSec } ?: 0.0
             val dSurfRaw = previousRawSurfC?.let { (surfC - it) / dtSec } ?: 0.0
-            val dCoreRaw = previousRawCoreC?.let { (coreC - it) / dtSec } ?: 0.0
 
-            dCoreEmaCPerS = if (!filterInitialized) 0.0 else 0.40 * dCoreRaw + 0.60 * dCoreEmaCPerS
+            dCoreEmaCPerS = computeSlidingSlopeCPerS(nowMs / 1000.0, coreC)
             coreHeatingRateCPerSState.value = dCoreEmaCPerS
 
             if (!isRestingModeState.value) {
@@ -324,15 +349,24 @@ data class ProbeState(
 
             val maxIntC = maxInternalTempC(coreC)
 
-            // Orthogonal flux detection (horizontal probe in flat steak/chicken)
+            // Hysteresis-debounced orthogonal/radial flux detection (covers both fast sears & 275°F roasts)
             val vAxial = predictor.computeAxialConductionRateCPerS(
                 temperatures = temperaturesCelsius,
                 coreIndex = lastCoreIndex,
                 alpha = effectiveDiffusivityState.value
             )
             vPerpCPerS = (dCoreEmaCPerS - vAxial).coerceAtLeast(0.0)
-            val isOrtho = (dCoreEmaCPerS > 0.015) && (dCoreEmaCPerS > 2.0 * max(vAxial, 0.003))
-            isOrthogonalHeatingState.value = isOrtho
+            val wantOrtho = (dCoreEmaCPerS > 0.004) && (dCoreEmaCPerS > 2.0 * max(vAxial, 0.0015)) && (ambC > coreC + 10.0)
+            if (wantOrtho) {
+                orthoEnterStreak++
+                orthoExitStreak = 0
+                if (orthoEnterStreak >= 3) isOrthogonalHeatingState.value = true
+            } else {
+                orthoExitStreak++
+                orthoEnterStreak = 0
+                if (orthoExitStreak >= 5) isOrthogonalHeatingState.value = false
+            }
+            val isOrtho = isOrthogonalHeatingState.value
 
             // Removal / Resting Mode with burner-turndown recovery
             if (!isRestingModeState.value && coreC > 35.0 && dAmbRaw < -0.15) {
@@ -343,7 +377,8 @@ data class ProbeState(
                     steadyHotInRestStreak = 0
                     peakSeenInRestC = coreC
                     coolingStreakInRest = 0
-                    dCoreAtPullCPerS = max(dCoreEmaCPerS, 0.01)
+                    flatRestSeconds = 0.0
+                    dCoreAtPullCPerS = max(dCoreEmaCPerS, 0.005)
                     val pullSlab = predictor.buildOrthogonalSlabProfile(
                         coreTempC = coreC,
                         vPerpCPerS = max(vPerpCPerS, dCoreEmaCPerS * 0.85),
@@ -372,7 +407,6 @@ data class ProbeState(
                     }
                 }
             } else {
-                // Exit Resting Mode if ambient rebounds OR stays steadily hot (>15°C above surface while not dropping)
                 if (dAmbRaw > -0.05 && ambC > surfC + 15.0) {
                     steadyHotInRestStreak++
                 } else {
@@ -384,20 +418,31 @@ data class ProbeState(
                     negAmbDropStreak = 0
                     steadyHotInRestStreak = 0
                     coolingStreakInRest = 0
+                    flatRestSeconds = 0.0
                     lastFlipOrLidEvent.value = "Steady Heat"
                 } else {
-                    if (coreC > peakSeenInRestC) {
+                    if (coreC > peakSeenInRestC + 0.02) {
                         peakSeenInRestC = coreC
                         coolingStreakInRest = 0
-                    } else if (dCoreRaw <= 0.0) {
-                        coolingStreakInRest++
+                        flatRestSeconds = 0.0
+                    } else {
+                        if (coreC <= peakSeenInRestC - 0.10) {
+                            coolingStreakInRest++
+                        } else {
+                            coolingStreakInRest = 0
+                        }
+                        if (dCoreEmaCPerS <= 0.0005) {
+                            flatRestSeconds += dtSec
+                        } else {
+                            flatRestSeconds = 0.0
+                        }
                     }
                     val tRestSec = ((nowMs - (restStartTimestampMs ?: nowMs)) / 1000.0).coerceAtLeast(0.0)
-                    if (dCoreEmaCPerS > 0.003) {
+                    if (dCoreEmaCPerS > 0.001) {
                         restDecaySamples.add(tRestSec to dCoreEmaCPerS)
-                        if (restDecaySamples.size > 24) restDecaySamples.removeAt(0)
+                        if (restDecaySamples.size > 36) restDecaySamples.removeAt(0)
                     }
-                    lastFlipOrLidEvent.value = if (coolingStreakInRest >= 3 && coreC <= peakSeenInRestC) {
+                    lastFlipOrLidEvent.value = if (coolingStreakInRest >= 3 || flatRestSeconds >= 60.0) {
                         "Post-Peak Cooling"
                     } else {
                         "Removed / Resting"
@@ -599,15 +644,14 @@ data class ProbeState(
     fun toDisplayTemperature(temperatureC: Double): Double = convertTemperature(temperatureC)
 
     private fun fitExponentialTauSeconds(samples: List<Pair<Double, Double>>): Double? {
-        if (samples.size < 6) return null
-        val window = samples.takeLast(12)
+        val window = samples.takeLast(24).filter { it.second > 0.001 }
+        if (window.size < 8) return null
         val n = window.size.toDouble()
         var sumX = 0.0
         var sumY = 0.0
         var sumXX = 0.0
         var sumXY = 0.0
         for ((x, rate) in window) {
-            if (rate <= 0.002) continue
             val y = ln(rate)
             sumX += x
             sumY += y
@@ -617,7 +661,7 @@ data class ProbeState(
         val denom = n * sumXX - sumX * sumX
         if (abs(denom) < 1e-6) return null
         val slope = (n * sumXY - sumX * sumY) / denom
-        return if (slope < -0.003) -1.0 / slope else null
+        return if (slope < -0.0005) -1.0 / slope else null
     }
 
     private fun selectBestAxialProfile(coreIdx: Int, surfIdx: Int, coreC: Double): Pair<DoubleArray, Double> {
@@ -676,13 +720,13 @@ data class ProbeState(
         val maxIntC = maxInternalTempC(coreC)
 
         val result: CarryoverPredictionResult = when {
-            coreC < 25.0 && surfC <= env.ambientTempC + 2.0 && dCoreEmaCPerS < 0.015 -> {
+            coreC < 25.0 && surfC <= env.ambientTempC + 2.0 && dCoreEmaCPerS < 0.005 -> {
                 solverModeLabel.value = "COLD"
                 CarryoverPredictionResult(coreC, 0.0, target, doubleArrayOf(coreC), 2.0)
             }
 
             isRestingModeState.value -> {
-                if (coolingStreakInRest >= 3 && coreC <= peakSeenInRestC) {
+                if (coolingStreakInRest >= 3 || flatRestSeconds >= 60.0) {
                     solverModeLabel.value = "POST-PEAK"
                     CarryoverPredictionResult(coreC, 0.0, target, doubleArrayOf(coreC), 2.0)
                 } else {
@@ -707,13 +751,14 @@ data class ProbeState(
                     )
 
                     val tRestSec = ((System.currentTimeMillis() - (restStartTimestampMs ?: System.currentTimeMillis())) / 1000.0).coerceAtLeast(0.0)
-                    val tauPrior = max(25.0, 0.65 * (halfThicknessAtPullM * halfThicknessAtPullM) / (PI * PI * max(8.0e-8, alpha)))
+                    val tauPrior = max(25.0, 0.72 * (halfThicknessAtPullM * halfThicknessAtPullM) / (PI * PI * max(8.0e-8, alpha)))
+                    val minRestForFit = max(35.0, 0.25 * tauPrior)
 
-                    if (restDecaySamples.size >= 6 && tRestSec >= 35.0 && dCoreEmaCPerS < 0.78 * dCoreAtPullCPerS && dCoreEmaCPerS > 0.002) {
+                    if (restDecaySamples.size >= 8 && tRestSec >= minRestForFit && dCoreEmaCPerS < 0.80 * dCoreAtPullCPerS && dCoreEmaCPerS > 0.001) {
                         val rawTau = fitExponentialTauSeconds(restDecaySamples) ?: tauPrior
                         val tauClamped = rawTau.coerceIn(0.5 * tauPrior, 1.5 * tauPrior)
                         val expPeakC = coreC + dCoreEmaCPerS * tauClamped
-                        val expTpkSec = max(6.0, tauClamped * ln(max(1.05, dCoreEmaCPerS / 0.004)))
+                        val expTpkSec = max(6.0, tauClamped * ln(max(1.05, dCoreEmaCPerS / 0.0015)))
                         val blendedPeakC = 0.75 * expPeakC + 0.25 * cnRes.peakCoreTempC
                         val blendedTpkSec = 0.75 * expTpkSec + 0.25 * cnRes.timeToPeakSeconds
                         val rise = (blendedPeakC - coreC).coerceAtLeast(0.0)
