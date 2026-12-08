@@ -164,6 +164,7 @@ fun CookingDashboard(
                 ambientTempC = probeState.rawAmbientTemperatureC.value,
                 targetTempC = effectiveTargetC,
                 displayTargetTemp = displayTargetTemp,
+                zoneDisplay = zoneDisplay,
                 suggestedPullCenterDisplay = suggestedPullCenterDisplay,
                 meatType = v5Material,
                 restingEnvironment = probeState.selectedRestingEnvironment.value,
@@ -399,6 +400,7 @@ private fun PullStatusBanner(
     ambientTempC: Double,
     targetTempC: Double,
     displayTargetTemp: Int,
+    zoneDisplay: String,
     suggestedPullCenterDisplay: Double?,
     meatType: MeatMaterials,
     restingEnvironment: RestingEnvironment,
@@ -539,15 +541,21 @@ private fun PullStatusBanner(
             headlineText = "OVEN TEMP BELOW TARGET"
             subText = "Raise cooker temp above ${displayTargetTemp}°"
         }
-        secondsToPull != null && secondsToPull > 0L -> {
-            val hours = secondsToPull!! / 3600L
-            val minutes = (secondsToPull!! % 3600L) / 60L
+        secondsToPull != null -> {
+            val etaSecs = secondsToPull ?: 0L
+            if (etaSecs > 0L) {
+                val hours = etaSecs / 3600L
+                val minutes = (etaSecs % 3600L) / 60L
             headlineText = if (hours > 0L) {
                 "EST. TIME TO PULL: ${hours}h ${minutes}m"
             } else {
                 "EST. TIME TO PULL: ${minutes} min"
             }
-            subText = "Pull at ${zoneDisplay} to finish at ${displayTargetTemp}°"
+                subText = "Pull at ${zoneDisplay} to finish at ${displayTargetTemp}°"
+            } else {
+                headlineText = "WARMING UP..."
+                subText = "Waiting for heat gradient to stabilize"
+            }
         }
         else -> {
             headlineText = "WARMING UP..."
