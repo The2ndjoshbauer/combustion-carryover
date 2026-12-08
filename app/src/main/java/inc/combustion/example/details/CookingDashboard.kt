@@ -1,17 +1,28 @@
 package inc.combustion.example.details
 
 import android.graphics.Typeface
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -38,6 +49,7 @@ import inc.combustion.example.theme.Combustion_Yellow
 import inc.combustion.framework.ble.device.MeatMaterials
 import inc.combustion.framework.service.LoggedProbeDataPoint
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.max
@@ -69,6 +81,7 @@ fun CookingDashboard(
     val predictedString = probeState.suggestedPullTemp.value
     val solverMode = probeState.solverModeLabel.value
     var zoneDisplay = "---"
+    var suggestedPullCenterDisplay: Double? = null
 
     if (solverMode == "COLD") {
         zoneDisplay = "Heating..."
@@ -76,11 +89,12 @@ fun CookingDashboard(
         try {
             val centerVal = predictedString.toDouble()
             if (centerVal > 5.0) {
+                suggestedPullCenterDisplay = centerVal
                 val maxPull = minOf((centerVal + 1.0).roundToInt(), displayTargetTemp)
                 val minPull = minOf((centerVal - 1.0).roundToInt(), maxPull - 1)
                 zoneDisplay = "$minPull° – $maxPull°"
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             zoneDisplay = "---"
         }
     }
@@ -104,8 +118,9 @@ fun CookingDashboard(
                 letterSpacing = 2.sp
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
+            // Hero Current -> Pull Zone Readout
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -117,7 +132,7 @@ fun CookingDashboard(
                         style = MaterialTheme.typography.h3,
                         fontWeight = FontWeight.Bold
                     )
-                    Text("CURRENT", style = MaterialTheme.typography.caption)
+                    Text("CURRENT", style = MaterialTheme.typography.caption, color = Color(0xFFB0B8C1))
                 }
 
                 Text(
@@ -137,8 +152,32 @@ fun CookingDashboard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
+            // High-Visibility Action Banner + Audible Pull Alarm
+            PullStatusBanner(
+                probeState = probeState,
+                temperaturesCelsius = probeState.temperaturesCelsius.toList(),
+                coreIndex = probeState.coreIndexState.value,
+                surfaceIndex = probeState.surfaceIndexState.value,
+                currentCoreTempC = probeState.rawCoreTemperatureC.value,
+                ambientTempC = probeState.rawAmbientTemperatureC.value,
+                targetTempC = effectiveTargetC,
+                displayTargetTemp = displayTargetTemp,
+                suggestedPullCenterDisplay = suggestedPullCenterDisplay,
+                meatType = v5Material,
+                restingEnvironment = probeState.selectedRestingEnvironment.value,
+                surfaceMoisturePhi = probeState.surfaceMoisturePhiState.value,
+                effectiveDiffusivity = probeState.effectiveDiffusivityState.value,
+                isOrthogonalHeating = probeState.isOrthogonalHeatingState.value,
+                orthogonalHalfThicknessM = probeState.estimatedHalfThicknessMetersState.value,
+                coreHeatingRateCPerS = probeState.coreHeatingRateCPerSState.value,
+                isRestingMode = probeState.isRestingModeState.value
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Target Doneness Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -169,7 +208,7 @@ fun CookingDashboard(
                     ),
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier
-                        .heightIn(min = 48.dp)
+                        .heightIn(min = 46.dp)
                         .testTag("set_target_temp_button")
                 ) {
                     Text(
@@ -183,30 +222,8 @@ fun CookingDashboard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            PhysicsTelemetrySummaryPanel(probeState = probeState)
-
-            Spacer(modifier = Modifier.height(12.dp))
-            Divider(color = Color.DarkGray, thickness = 1.dp)
-            Spacer(modifier = Modifier.height(12.dp))
-
-            V4PredictionCard(
-                temperaturesCelsius = probeState.temperaturesCelsius.toList(),
-                coreIndex = probeState.coreIndexState.value,
-                surfaceIndex = probeState.surfaceIndexState.value,
-                currentCoreTempC = probeState.rawCoreTemperatureC.value,
-                ambientTempC = probeState.rawAmbientTemperatureC.value,
-                targetTempC = effectiveTargetC,
-                meatType = v5Material,
-                selectedMeat = selectedMeat,
-                restingEnvironment = probeState.selectedRestingEnvironment.value,
-                surfaceMoisturePhi = probeState.surfaceMoisturePhiState.value,
-                effectiveDiffusivity = probeState.effectiveDiffusivityState.value,
-                isOrthogonalHeating = probeState.isOrthogonalHeatingState.value,
-                orthogonalHalfThicknessM = probeState.estimatedHalfThicknessMetersState.value,
-                coreHeatingRateCPerS = probeState.coreHeatingRateCPerSState.value,
-                isRestingMode = probeState.isRestingModeState.value,
-                solverModeLabel = probeState.solverModeLabel.value
-            )
+            // Clean 2-Tile Summary (Resting Peak + Food Safety)
+            CleanSummaryRow(probeState = probeState)
 
             Spacer(modifier = Modifier.height(12.dp))
 
@@ -219,7 +236,7 @@ fun CookingDashboard(
             Spacer(modifier = Modifier.height(16.dp))
 
             Text(
-                text = "Choi & Okos Protein / Fat Class:",
+                text = "Protein / Fat Class:",
                 style = MaterialTheme.typography.body2,
                 color = Color.Gray
             )
@@ -283,7 +300,7 @@ fun CookingDashboard(
             Spacer(modifier = Modifier.height(16.dp))
 
             Text(
-                text = "Resting Environment Boundary Preset:",
+                text = "Resting Setup:",
                 style = MaterialTheme.typography.body2,
                 color = Color.Gray
             )
@@ -337,9 +354,9 @@ fun CookingDashboard(
             Spacer(modifier = Modifier.height(16.dp))
 
             val exportLabel = if (recordCount > 0) {
-                "Export CSV (Glide Path + $recordCount Logs)"
+                "Export Cook CSV ($recordCount Logs)"
             } else {
-                "Export Live Snapshot CSV (Glide Path)"
+                "Export Live Snapshot CSV"
             }
 
             Button(
@@ -373,21 +390,236 @@ fun CookingDashboard(
 }
 
 @Composable
-private fun PhysicsTelemetrySummaryPanel(probeState: ProbeState) {
+private fun PullStatusBanner(
+    probeState: ProbeState,
+    temperaturesCelsius: List<Double>,
+    coreIndex: Int,
+    surfaceIndex: Int,
+    currentCoreTempC: Double,
+    ambientTempC: Double,
+    targetTempC: Double,
+    displayTargetTemp: Int,
+    suggestedPullCenterDisplay: Double?,
+    meatType: MeatMaterials,
+    restingEnvironment: RestingEnvironment,
+    surfaceMoisturePhi: Double,
+    effectiveDiffusivity: Double,
+    isOrthogonalHeating: Boolean,
+    orthogonalHalfThicknessM: Double,
+    coreHeatingRateCPerS: Double,
+    isRestingMode: Boolean
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val predictor = remember { PhysicsPredictor() }
+
+    var secondsToPull by remember { mutableStateOf<Long?>(null) }
+    var alarmMuted by remember(displayTargetTemp) { mutableStateOf(false) }
+
+    LaunchedEffect(
+        currentCoreTempC,
+        ambientTempC,
+        targetTempC,
+        meatType,
+        restingEnvironment,
+        surfaceMoisturePhi,
+        effectiveDiffusivity,
+        isOrthogonalHeating,
+        isRestingMode,
+        coreIndex,
+        surfaceIndex
+    ) {
+        if (isRestingMode) {
+            secondsToPull = 0L
+        } else if (currentCoreTempC > 0.0 && ambientTempC > 30.0) {
+            secondsToPull = predictor.predictSecondsToPull(
+                temperaturesCelsius = temperaturesCelsius,
+                coreIndex = coreIndex,
+                surfaceIndex = surfaceIndex,
+                ambientTempC = ambientTempC,
+                targetTempC = targetTempC,
+                meatType = meatType,
+                isWrapped = restingEnvironment.isInsulated,
+                customDiffusivity = effectiveDiffusivity,
+                restingEnvironment = restingEnvironment,
+                initialSurfaceMoisturePhi = surfaceMoisturePhi,
+                isOrthogonalHeating = isOrthogonalHeating,
+                orthogonalHalfThicknessM = orthogonalHalfThicknessM,
+                coreHeatingRateCPerS = coreHeatingRateCPerS,
+                isRestingMode = false
+            )
+        } else {
+            secondsToPull = null
+        }
+    }
+
+    val currentDisplayTemp = probeState.toDisplayTemperature(currentCoreTempC)
+    val predictedPeakC = probeState.rawPredictedRestingPeakC.value
+    val isInPullZone = !isRestingMode &&
+        currentCoreTempC > 25.0 &&
+        (
+            secondsToPull == 0L ||
+                (predictedPeakC >= targetTempC - 0.15) ||
+                (suggestedPullCenterDisplay != null && currentDisplayTemp >= suggestedPullCenterDisplay - 0.5)
+            )
+
+    val isApproachingPull = !isRestingMode && !isInPullZone && (
+        (secondsToPull != null && secondsToPull in 1L..180L) ||
+            (suggestedPullCenterDisplay != null && currentDisplayTemp >= suggestedPullCenterDisplay - 3.0)
+        )
+
+    // Repeat audible pull alarm every 20 seconds while in PULL NOW state unless muted
+    LaunchedEffect(isInPullZone, alarmMuted) {
+        if (isInPullZone && !alarmMuted) {
+            while (true) {
+                PullAlarmManager.triggerPullChime(context, scope, force = false)
+                delay(5_000L)
+            }
+        } else if (!isInPullZone) {
+            alarmMuted = false
+            PullAlarmManager.resetCooldown()
+        }
+    }
+
+    val pulseTransition = rememberInfiniteTransition(label = "pull_pulse")
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = if (isInPullZone) 0.72f else 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 650),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pull_alpha"
+    )
+
+    val bannerBg by animateColorAsState(
+        targetValue = when {
+            isInPullZone -> Combustion_Red
+            isApproachingPull -> Combustion_Yellow
+            isRestingMode -> Color(0xFF1B3A2F)
+            else -> Color(0xFF23272D)
+        },
+        label = "banner_bg"
+    )
+
+    val headlineColor = when {
+        isInPullZone -> Color.White
+        isApproachingPull -> Color.Black
+        isRestingMode -> Color(0xFF69F0AE)
+        else -> Color.White
+    }
+
+    val subColor = when {
+        isInPullZone -> Color(0xFFFFEBEE)
+        isApproachingPull -> Color(0xFF212121)
+        else -> Color(0xFFB0B8C1)
+    }
+
+    val headlineText: String
+    val subText: String
+    when {
+        isRestingMode -> {
+            headlineText = if (probeState.solverModeLabel.value == "POST-PEAK") {
+                "REST COMPLETE"
+            } else {
+                "RESTING — TRACKING PEAK"
+            }
+            subText = "Target ${displayTargetTemp}° • Projected Peak ${probeState.predictedRestingPeakTemp.value}°"
+        }
+        isInPullZone -> {
+            headlineText = "PULL NOW!"
+            subText = "Carryover will reach ${displayTargetTemp}° target"
+        }
+        isApproachingPull -> {
+            val minsLeft = ((secondsToPull ?: 60L) / 60L).coerceAtLeast(1L)
+            headlineText = "GET READY TO PULL (~${minsLeft} MIN)"
+            subText = "Approaching ${zoneDisplay} pull zone"
+        }
+        secondsToPull == -1L -> {
+            headlineText = "OVEN TEMP BELOW TARGET"
+            subText = "Raise cooker temp above ${displayTargetTemp}°"
+        }
+        secondsToPull != null && secondsToPull > 0L -> {
+            val hours = secondsToPull!! / 3600L
+            val minutes = (secondsToPull!! % 3600L) / 60L
+            headlineText = if (hours > 0L) {
+                "EST. TIME TO PULL: ${hours}h ${minutes}m"
+            } else {
+                "EST. TIME TO PULL: ${minutes} min"
+            }
+            subText = "Pull at ${zoneDisplay} to finish at ${displayTargetTemp}°"
+        }
+        else -> {
+            headlineText = "WARMING UP..."
+            subText = "Waiting for heat gradient to stabilize"
+        }
+    }
+
+    Surface(
+        color = bannerBg,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(pulseAlpha)
+            .testTag("pull_status_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = headlineText,
+                    style = MaterialTheme.typography.subtitle1,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = headlineColor
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subText,
+                    style = MaterialTheme.typography.caption,
+                    color = subColor
+                )
+            }
+
+            IconButton(
+                onClick = {
+                    if (isInPullZone) {
+                        alarmMuted = !alarmMuted
+                        if (!alarmMuted) {
+                            PullAlarmManager.triggerPullChime(context, scope, force = true)
+                        }
+                    } else {
+                        PullAlarmManager.triggerPullChime(context, scope, force = true)
+                    }
+                },
+                modifier = Modifier.size(40.dp)
+            ) {
+                Icon(
+                    imageVector = if (alarmMuted) Icons.Filled.NotificationsOff else Icons.Filled.NotificationsActive,
+                    contentDescription = if (alarmMuted) "Unmute Pull Alarm" else "Test or Mute Pull Alarm",
+                    tint = headlineColor
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CleanSummaryRow(probeState: ProbeState) {
     val selectedMeat = probeState.selectedMeatType.value
     val targetLog10 = selectedMeat.targetSalmonellaLog10
     val liveLog10 = probeState.livePasteurizationLog10.value
     val restLog10 = probeState.projectedRestPasteurizationLog10.value
-    val collagenPct = probeState.collagenConversionPct.value
-    val moisturePhi = probeState.surfaceMoisturePhiState.value
-    val eventStatus = probeState.lastFlipOrLidEvent.value
-    val solverMode = probeState.solverModeLabel.value
 
     val safetyStatusLabel: String
     val safetyBadgeColor: Color
     when {
         liveLog10 >= targetLog10 -> {
-            safetyStatusLabel = "FSIS SAFE"
+            safetyStatusLabel = "PASTEURIZED"
             safetyBadgeColor = Color(0xFF00C853)
         }
         restLog10 >= targetLog10 -> {
@@ -395,144 +627,73 @@ private fun PhysicsTelemetrySummaryPanel(probeState: ProbeState) {
             safetyBadgeColor = Combustion_Yellow
         }
         else -> {
-            safetyStatusLabel = String.format(Locale.US, "%.1f LOG", targetLog10)
+            safetyStatusLabel = "COOKING"
             safetyBadgeColor = Color(0xFF90A4AE)
         }
     }
 
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0xFF1A1D22), shape = RoundedCornerShape(12.dp))
-            .padding(12.dp)
             .testTag("physics_telemetry_summary_panel"),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        // Tile 1: Resting Peak & Time to Peak
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .background(Color(0xFF23272D), shape = RoundedCornerShape(10.dp))
+                .padding(12.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .background(Color(0xFF252930), shape = RoundedCornerShape(8.dp))
-                    .padding(10.dp)
-            ) {
-                Text(
-                    text = "TIME TO PEAK ($solverMode)",
-                    style = MaterialTheme.typography.overline,
-                    color = Color(0xFFB0B8C1)
-                )
-                Text(
-                    text = probeState.timeToPeakMinutes.value,
-                    style = MaterialTheme.typography.h6,
-                    fontWeight = FontWeight.Bold,
-                    color = Combustion_Yellow
-                )
-                Text(
-                    text = "Resting Peak: ${probeState.predictedRestingPeakTemp.value}°",
-                    style = MaterialTheme.typography.caption,
-                    color = Color(0xFFD5DCE2)
-                )
-            }
-
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .background(Color(0xFF252930), shape = RoundedCornerShape(8.dp))
-                    .padding(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "FSIS LOG-KILL",
-                        style = MaterialTheme.typography.overline,
-                        color = Color(0xFFB0B8C1)
-                    )
-                    Text(
-                        text = safetyStatusLabel,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = safetyBadgeColor
-                    )
-                }
-                Text(
-                    text = String.format(Locale.US, "%.1f ➜ %.1f log₁₀", liveLog10, restLog10),
-                    style = MaterialTheme.typography.h6,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White
-                )
-                val comeUpNote = if (probeState.slowComeUpPenaltyActive.value) {
-                    "AMIF 2x D-Penalty Active"
+            Text(
+                text = "EST. RESTING PEAK",
+                style = MaterialTheme.typography.overline,
+                color = Color(0xFFB0B8C1)
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = if (probeState.predictedRestingPeakTemp.value == "---") {
+                    "---"
                 } else {
-                    "Live ➜ Post-Rest Carryover"
-                }
-                Text(
-                    text = comeUpNote,
-                    style = MaterialTheme.typography.caption,
-                    color = if (probeState.slowComeUpPenaltyActive.value) Combustion_Red else Color(0xFFD5DCE2)
-                )
-            }
+                    "${probeState.predictedRestingPeakTemp.value}°"
+                },
+                style = MaterialTheme.typography.h5,
+                fontWeight = FontWeight.Bold,
+                color = Combustion_Yellow
+            )
+            Text(
+                text = "Peaks in ${probeState.timeToPeakMinutes.value}",
+                style = MaterialTheme.typography.caption,
+                color = Color(0xFFD5DCE2)
+            )
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        // Tile 2: Food Safety (FSIS Log-Kill)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .background(Color(0xFF23272D), shape = RoundedCornerShape(10.dp))
+                .padding(12.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .background(Color(0xFF252930), shape = RoundedCornerShape(8.dp))
-                    .padding(10.dp)
-            ) {
-                Text(
-                    text = "COLLAGEN GELATIN %",
-                    style = MaterialTheme.typography.overline,
-                    color = Color(0xFFB0B8C1)
-                )
-                Text(
-                    text = String.format(Locale.US, "%.1f%%", collagenPct),
-                    style = MaterialTheme.typography.h6,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFF00E5FF)
-                )
-                LinearProgressIndicator(
-                    progress = (collagenPct / 100.0).toFloat().coerceIn(0f, 1f),
-                    color = Color(0xFF00E5FF),
-                    backgroundColor = Color(0xFF37474F),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp)
-                        .height(5.dp)
-                )
-            }
-
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .background(Color(0xFF252930), shape = RoundedCornerShape(8.dp))
-                    .padding(10.dp)
-            ) {
-                Text(
-                    text = "CRUST φ_w & OBSERVER",
-                    style = MaterialTheme.typography.overline,
-                    color = Color(0xFFB0B8C1)
-                )
-                Text(
-                    text = String.format(Locale.US, "φ_w = %.2f", moisturePhi),
-                    style = MaterialTheme.typography.h6,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFFFF9100)
-                )
-                Text(
-                    text = eventStatus,
-                    style = MaterialTheme.typography.caption,
-                    color = if (eventStatus == "Steady Heat") Color(0xFFD5DCE2) else Combustion_Yellow
-                )
-            }
+            Text(
+                text = "FOOD SAFETY",
+                style = MaterialTheme.typography.overline,
+                color = Color(0xFFB0B8C1)
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = safetyStatusLabel,
+                style = MaterialTheme.typography.h6,
+                fontWeight = FontWeight.Bold,
+                color = safetyBadgeColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = String.format(Locale.US, "%.1f / %.1f log₁₀ kill", restLog10, targetLog10),
+                style = MaterialTheme.typography.caption,
+                color = Color(0xFFD5DCE2)
+            )
         }
     }
 }
@@ -551,7 +712,6 @@ fun GlidePathRealTimeChart(
     val effectiveAlpha = probeState.effectiveDiffusivityState.value
     val surfacePhi = probeState.surfaceMoisturePhiState.value
 
-    // Compute chart series off the Main UI thread and merge downloaded logs + live samples
     val computedPoints by produceState<List<ComputedChartPoint>>(
         initialValue = emptyList(),
         loggedSnapshot.size,
@@ -644,7 +804,7 @@ fun GlidePathRealTimeChart(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "REAL-TIME GLIDE PATH TELEMETRY",
+                    text = "TEMPERATURE & PULL CURVE",
                     style = MaterialTheme.typography.overline,
                     color = Color(0xFFB0B8C1),
                     letterSpacing = 1.2.sp
@@ -665,7 +825,7 @@ fun GlidePathRealTimeChart(
                 ChartLegendChip(color = Color(0xFF00E5FF), label = "Core")
                 ChartLegendChip(color = Color(0xFFFF9100), label = "Surface")
                 ChartLegendChip(color = Combustion_Yellow, label = "Resting Peak")
-                ChartLegendChip(color = Combustion_Red, label = "Pull Target")
+                ChartLegendChip(color = Combustion_Red, label = "Pull Zone")
             }
 
             Spacer(modifier = Modifier.height(8.dp))
@@ -678,7 +838,7 @@ fun GlidePathRealTimeChart(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "Waiting for live probe temperature telemetry...",
+                        text = "Waiting for probe temperature...",
                         style = MaterialTheme.typography.caption,
                         color = Color.Gray
                     )
@@ -692,7 +852,7 @@ fun GlidePathRealTimeChart(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(220.dp)
+                        .height(210.dp)
                         .testTag("glide_path_line_chart"),
                     update = { chart ->
                         updateGlidePathChartData(
@@ -877,7 +1037,7 @@ fun MeatButton(
         border = if (!isSelected) BorderStroke(1.dp, borderColor) else null,
         shape = RoundedCornerShape(50),
         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-        modifier = modifier.heightIn(min = 48.dp)
+        modifier = modifier.heightIn(min = 46.dp)
     ) {
         Text(
             text = "$icon $label",
@@ -905,150 +1065,16 @@ fun RestingEnvironmentChip(
         colors = ButtonDefaults.buttonColors(backgroundColor = bgColor),
         border = BorderStroke(1.dp, borderColor),
         shape = RoundedCornerShape(10.dp),
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-        modifier = modifier.heightIn(min = 48.dp)
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+        modifier = modifier.heightIn(min = 44.dp)
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = environment.shortLabel,
-                color = textColor,
-                fontSize = 11.sp,
-                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = String.format(Locale.US, "h=%.1f | ε=%.2f", environment.hConvectiveWPerM2K, environment.emissivity),
-                color = Color(0xFFCFD8DC),
-                fontSize = 9.sp,
-                maxLines = 1
-            )
-        }
-    }
-}
-
-@Composable
-fun V4PredictionCard(
-    temperaturesCelsius: List<Double>,
-    coreIndex: Int,
-    surfaceIndex: Int,
-    currentCoreTempC: Double,
-    ambientTempC: Double,
-    targetTempC: Double,
-    meatType: MeatMaterials,
-    selectedMeat: MeatType = MeatType.BEEF,
-    restingEnvironment: RestingEnvironment = RestingEnvironment.CERAMIC_PLATE,
-    surfaceMoisturePhi: Double = 0.75,
-    effectiveDiffusivity: Double,
-    isOrthogonalHeating: Boolean = false,
-    orthogonalHalfThicknessM: Double = 0.015,
-    coreHeatingRateCPerS: Double = 0.0,
-    isRestingMode: Boolean = false,
-    solverModeLabel: String = "AXIAL 1D"
-) {
-    val predictor = remember { PhysicsPredictor() }
-
-    var predictionText by remember { mutableStateOf("Waiting for data...") }
-    var textColor by remember { mutableStateOf(Color.DarkGray) }
-
-    val choiProps = remember(selectedMeat, currentCoreTempC) {
-        selectedMeat.evaluateProperties(currentCoreTempC.coerceAtLeast(20.0))
-    }
-
-    LaunchedEffect(
-        currentCoreTempC,
-        ambientTempC,
-        targetTempC,
-        meatType,
-        restingEnvironment,
-        surfaceMoisturePhi,
-        effectiveDiffusivity,
-        isOrthogonalHeating,
-        isRestingMode,
-        coreIndex,
-        surfaceIndex
-    ) {
-        if (isRestingMode) {
-            predictionText = "RESTING MODE (Tracking Live Peak)"
-            textColor = Combustion_Red
-        } else if (currentCoreTempC > 0.0 && ambientTempC > 30.0) {
-            predictionText = "Simulating Crank-Nicolson..."
-
-            val seconds = predictor.predictSecondsToPull(
-                temperaturesCelsius = temperaturesCelsius,
-                coreIndex = coreIndex,
-                surfaceIndex = surfaceIndex,
-                ambientTempC = ambientTempC,
-                targetTempC = targetTempC,
-                meatType = meatType,
-                isWrapped = restingEnvironment.isInsulated,
-                customDiffusivity = effectiveDiffusivity,
-                restingEnvironment = restingEnvironment,
-                initialSurfaceMoisturePhi = surfaceMoisturePhi,
-                isOrthogonalHeating = isOrthogonalHeating,
-                orthogonalHalfThicknessM = orthogonalHalfThicknessM,
-                coreHeatingRateCPerS = coreHeatingRateCPerS,
-                isRestingMode = false
-            )
-
-            when {
-                seconds == -1L -> {
-                    predictionText = "Stall / Ambient Below Target"
-                    textColor = Color.Red
-                }
-                seconds == 0L -> {
-                    predictionText = "PULL NOW (In Pull Zone)"
-                    textColor = Combustion_Red
-                }
-                else -> {
-                    val hours = seconds / 3600
-                    val minutes = (seconds % 3600) / 60
-                    predictionText = "Time to Pull: ${hours}h ${minutes}m"
-                    textColor = Color(0xFF006400)
-                }
-            }
-        } else {
-            predictionText = "Probe Cold / Disconnected"
-            textColor = Color.DarkGray
-        }
-    }
-
-    Card(
-        elevation = 2.dp,
-        backgroundColor = Color(0xFFF5F5F5),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp)
-    ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Text(
-                text = "V5.2 ORACLE ($solverModeLabel • ${meatType.displayName} • ${restingEnvironment.shortLabel})",
-                style = MaterialTheme.typography.overline,
-                color = Color.DarkGray
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = predictionText,
-                style = MaterialTheme.typography.h6,
-                color = textColor
-            )
-            val thicknessNote = if (isOrthogonalHeating) {
-                String.format(Locale.US, " | Est. Cut: %.2f\"", (orthogonalHalfThicknessM * 2.0) / 0.0254)
-            } else {
-                ""
-            }
-            Text(
-                text = String.format(
-                    Locale.US,
-                    "Calibrated α: %.2f × 10⁻⁷ m²/s [%.2f–%.2f]%s",
-                    effectiveDiffusivity * 1e7,
-                    choiProps.alphaPerpM2PerS * 1e7,
-                    choiProps.alphaParallelM2PerS * 1e7,
-                    thicknessNote
-                ),
-                style = MaterialTheme.typography.caption,
-                color = Color.DarkGray
-            )
-        }
+        Text(
+            text = environment.shortLabel,
+            color = textColor,
+            fontSize = 12.sp,
+            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
