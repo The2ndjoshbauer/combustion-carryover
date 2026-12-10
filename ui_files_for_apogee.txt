@@ -1,0 +1,3080 @@
+ALL KT FILES:
+  app/src/main/java/inc/combustion/example/CarryoverPredictor.kt
+  app/src/main/java/inc/combustion/example/Extensions.kt
+  app/src/main/java/inc/combustion/example/MainActivity.kt
+  app/src/main/java/inc/combustion/example/MainScreen.kt
+  app/src/main/java/inc/combustion/example/theme/Color.kt
+  app/src/main/java/inc/combustion/example/theme/Shape.kt
+  app/src/main/java/inc/combustion/example/theme/Theme.kt
+  app/src/main/java/inc/combustion/example/theme/Type.kt
+  app/src/main/java/inc/combustion/example/settings/SettingsScreen.kt
+  app/src/main/java/inc/combustion/example/settings/SettingsViewModel.kt
+  app/src/main/java/inc/combustion/example/prediction/FopdtCarryoverEngine.kt
+  app/src/main/java/inc/combustion/example/prediction/PhysicsPredictor.kt
+  app/src/main/java/inc/combustion/example/components/CardComponents.kt
+  app/src/main/java/inc/combustion/example/components/Dialogs.kt
+  app/src/main/java/inc/combustion/example/components/LineChart.kt
+  app/src/main/java/inc/combustion/example/components/NumberPicker.kt
+  app/src/main/java/inc/combustion/example/components/ProbeState.kt
+  app/src/main/java/inc/combustion/example/components/RadioButtonRow.kt
+  app/src/main/java/inc/combustion/example/components/Scaffold.kt
+  app/src/main/java/inc/combustion/example/devices/DevicesScreen.kt
+  app/src/main/java/inc/combustion/example/devices/DevicesViewModel.kt
+  app/src/main/java/inc/combustion/example/details/CookingDashboard.kt
+  app/src/main/java/inc/combustion/example/details/DetailsScreen.kt
+  app/src/main/java/inc/combustion/example/details/DetailsViewModel.kt
+  app/src/main/java/inc/combustion/example/details/PullAlarmManager.kt
+  app/src/main/java/inc/combustion/framework/ble/device/MeatMaterials.kt
+  app/src/main/java/inc/combustion/framework/ble/device/ThermalSimulator.kt
+
+================================================================================
+FILE: app/build.gradle
+================================================================================
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+    namespace = "inc.combustion.example"
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "inc.combustion.example"
+        minSdk = 24
+        targetSdk = 36
+        versionCode = 2008
+        versionName = "2.4.0-fopdt"
+
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        vectorDrawables {
+            useSupportLibrary = true
+        }
+    }
+
+    signingConfigs {
+        create("debugConfig") {
+            storeFile = file("${rootDir}/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debugConfig")
+        }
+        release {
+            minifyEnabled = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.getByName("debugConfig")
+        }
+    }
+
+    compileOptions {
+        coreLibraryDesugaringEnabled = true
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        compose = true
+        viewBinding = true
+        buildConfig = true
+    }
+
+    packaging {
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+
+    lint {
+        quiet = true
+        abortOnError = true
+        ignoreWarnings = false
+        checkDependencies = true
+    }
+}
+
+tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        freeCompilerArgs.addAll([
+                "-opt-in=kotlin.ExperimentalUnsignedTypes",
+                "-opt-in=com.juul.kable.ObsoleteKableApi"
+        ])
+    }
+}
+
+dependencies {
+    implementation project(':combustion-android-ble')
+
+    implementation('androidx.core:core-ktx:1.12.0')
+    implementation("androidx.appcompat:appcompat:1.6.1")
+    implementation("com.google.android.material:material:1.8.0")
+    implementation("androidx.compose.ui:ui:1.5.4")
+    implementation("androidx.compose.material:material:1.5.4")
+    implementation("androidx.compose.material:material-icons-extended:1.5.4")
+    implementation("androidx.compose.ui:ui-tooling-preview:1.5.4")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:$lifecycle_runtime_ktx_version")
+    implementation("androidx.activity:activity-compose:$activity_compose_version")
+    implementation("androidx.navigation:navigation-compose:$navigation_compose_version")
+    implementation("androidx.navigation:navigation-common-ktx:$navigation_common_ktx_version")
+    implementation("com.github.alorma:compose-settings-ui:$settings_compose_version")
+    implementation("com.vmadalin:easypermissions-ktx:$easypermissions_ktx_version")
+    implementation("androidx.lifecycle:lifecycle-service:$lifecycle_service_version")
+    implementation("org.jetbrains.kotlin:kotlin-reflect:$kotlin_version")
+    implementation("androidx.compose.ui:ui-viewbinding:1.5.4")
+    implementation("com.github.PhilJay:MPAndroidChart:$mpandroidchart_version")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
+    androidTestImplementation("androidx.test.ext:junit:1.1.5")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.5.1")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4:1.5.4")
+    debugImplementation("androidx.compose.ui:ui-tooling:1.5.4")
+    testImplementation('junit:junit:4.13.2')
+    testImplementation("org.jetbrains.kotlin:kotlin-test-junit:$kotlin_version")
+}
+================================================================================
+FILE: app/src/main/java/inc/combustion/example/MainActivity.kt
+================================================================================
+/*
+ * Project: Combustion Inc. Android Example
+ * File: MainActivity.kt
+ * Author: https://github.com/miwright2
+ *
+ * MIT License
+ *
+ * Copyright (c) 2022. Combustion Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+package inc.combustion.example
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import android.widget.Toast
+import androidx.activity.compose.setContent
+import androidx.annotation.RequiresApi
+import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.runtime.*
+import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider.getUriForFile
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.vmadalin.easypermissions.EasyPermissions
+import com.vmadalin.easypermissions.dialogs.SettingsDialog
+import inc.combustion.framework.service.DeviceManager
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.*
+import inc.combustion.example.theme.Combustion_Yellow
+import inc.combustion.framework.service.ProbeScanner
+import java.io.File
+import java.io.FileOutputStream
+
+class MainActivity : AppCompatActivity(), EasyPermissions.PermissionCallbacks {
+
+    private var isScanning = mutableStateOf(false)
+    private var bluetoothIsOn = mutableStateOf(false)
+    private var notificationId : Int? = null
+
+    companion object {
+        const val COMBUSTION_PERMISSIONS_REQUEST: Int = 1
+        val COMBUSTION_CONSENTING_PERMISSIONS =
+
+            // API Level 31 (Android 12) or Higher
+            if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                arrayOf(
+                    Manifest.permission.BLUETOOTH_SCAN,
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                    Manifest.permission.POST_NOTIFICATIONS
+                )
+            }
+            // Lower than API Level 31
+            else {
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                )
+            }
+
+        const val USE_FOREGROUND_SERVICE = true
+        const val DEMO_PROBE_SCANNER = false
+    }
+
+    init {
+        // The following shows how to use the ProbeScanner to collect scan results
+        // independent of the Combustion Service.  This class runs only during the
+        // lifecycle scope of this component.  Results are returned in the collect.
+        if(DEMO_PROBE_SCANNER) {
+            ProbeScanner.start(this)
+            lifecycleScope.launch {
+                repeatOnLifecycle(Lifecycle.State.CREATED) {
+                    ProbeScanner.scanResults.collect {
+                        Log.d(LOG_TAG, "$it")
+                    }
+                }
+            }
+        }
+    }
+
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // The following switches can be used to increase the verbosity of debug log
+        // messages from the library.  We will continue to update these as needed to
+        // control the output of the log.
+        //  
+        // DebugSettings.DEBUG_LOG_BLE_UART_IO = true
+        // DebugSettings.DEBUG_LOG_BLE_OPERATIONS = true
+        // DebugSettings.DEBUG_LOG_CONNECTION_STATE = true
+        // DebugSettings.DEBUG_LOG_LOG_MANAGER_IO = true
+        // DebugSettings.DEBUG_LOG_SESSION_STATUS = true
+        // DebugSettings.DEBUG_LOG_TRANSFER = true
+
+        // Initialize the DeviceManger
+        DeviceManager.initialize(application, DeviceManager.Settings(
+            meatNetEnabled = false,
+            autoReconnect = true,
+            autoLogTransfer = true
+        ))
+
+        val repository = DeviceManager.instance
+
+        // If the DeviceManager is already initialized and bound to the Combustion Android Service,
+        // then the lambda registered here is immediately called.  Otherwise, this callback is
+        // executed asynchronously when once bounds to the service.
+        repository.registerOnBoundInitialization {
+            lifecycleScope.launch {
+                repeatOnLifecycle(Lifecycle.State.STARTED) {
+
+                    // Collect on the discoveredProbesFlow and handle DeviceDiscoveredEvents that
+                    // are produces by the service.  We process these state updates in the
+                    // MainActivity to handle application wide events the affect all screens.
+                    //
+                    // We keep track of the Bluetooth enable/disable state and BLE scanning
+                    // on/off state, so that we can inform the user.
+                    //
+                    // NOTE: Scanning is automatically disabled when Bluetooth is off.  And it is
+                    // not automatically enabled when Bluetooth is turned on. To enable scanning
+                    // across Bluetooth state changes, turn it on in response to the BluetoothOn
+                    // event.  See below.
+                    repository.networkFlow.collect { state ->
+                        val bluetoothTurnedOn = !bluetoothIsOn.value && state.bluetoothOn
+                        val bluetoothTurnedOff = bluetoothIsOn.value && !state.bluetoothOn
+
+                        isScanning.value = state.scanningOn
+                        bluetoothIsOn.value = state.bluetoothOn
+
+                        if(bluetoothTurnedOn) {
+                            // Start scanning when Bluetooth turns on
+                            tryStartScan()
+                        }
+
+                        if(bluetoothTurnedOff) {
+                            // We clear devices when Bluetooth is off.  This isn't required, just
+                            // how the example behaves.
+                            repository.clearDevices()
+                        }
+                    }
+                }
+            }
+
+            // Same as above, we clear devices when Bluetooth is off.  This isn't required,
+            // just how the example behaves
+            bluetoothIsOn.value = repository.networkFlow.value.bluetoothOn
+            if(!bluetoothIsOn.value) {
+                repository.clearDevices()
+            }
+        }
+
+        val notification = if(USE_FOREGROUND_SERVICE) {
+            // Create an explicit intent for an Activity in your app
+            val intent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            }
+
+            val pendingIntent: PendingIntent = PendingIntent.getActivity(
+                this, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+
+            val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                createNotificationChannel(
+                    "Combustion.Example.Channel",
+                    "Combustion Example")
+            } else {
+                ""
+            }
+
+            NotificationCompat.Builder(this, channelId)
+                .setContentTitle("Combustion Inc.")
+                .setContentText("Helping make your cook more enjoyable")
+                .setContentIntent(pendingIntent)
+                .setAutoCancel(false)
+                .setSmallIcon((R.drawable.ic_flame_24))
+                .build()
+
+        } else {
+            null
+        }
+
+        // Start the Service.  Optionally pass in the foreground notification to display
+        // to the user for the service.  Store the notification ID so that it can be
+        // canceled on exit.
+        //
+        // If the Service is used globally throughout the app, this action only needs
+        // to happen once.  If the app calls stopService, then a subsequent call to
+        // start service is needed.
+        notificationId = DeviceManager.startCombustionService(notification)
+
+        // Binds the the DeviceManager singleton to the Combustion Service so that the
+        // singleton can make API calls to the service throughout the app.
+        //
+        // See README.md for further guidelines on managing Service Lifecycle in more
+        // complex apps.
+        DeviceManager.bindCombustionService()
+
+        setContent {
+            MainScreen(isScanning, bluetoothIsOn) { fileName, fileData -> shareTextData(fileName, fileData) }
+        }
+    }
+
+    override fun onPermissionsDenied(requestCode: Int, perms: List<String>) {
+        if (EasyPermissions.somePermissionPermanentlyDenied(this, perms)) {
+            SettingsDialog.Builder(this).build().show()
+        }
+    }
+
+    override fun onPermissionsGranted(requestCode: Int, perms: List<String>) {
+        startScanIfPermitted()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        EasyPermissions.onRequestPermissionsResult(requestCode, permissions, grantResults, this)
+    }
+
+    override fun onDestroy() {
+        // If we have a notification ID for the service, make sure we cancel it
+        // when the application exits.
+        notificationId?.let {
+            val service = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            service.cancel(it)
+        }
+
+        // Stops the Combustion Service. The DeviceManager will automatically unbind the connection
+        // when all references reach 0.
+        //
+        // See README.md for further guidelines on managing Service Lifecycle in more
+        // complex apps.
+        DeviceManager.stopCombustionService()
+
+        super.onDestroy()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun createNotificationChannel(channelId: String, channelName: String): String{
+        val service = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val chan = NotificationChannel(
+            channelId,
+            channelName,
+            NotificationManager.IMPORTANCE_NONE
+        )
+
+        chan.lightColor = Combustion_Yellow.hashCode()
+        chan.lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+
+        service.createNotificationChannel(chan)
+
+        return channelId
+    }
+    /**
+     * If the user has consented to the required Bluetooth permissions, then start scanning
+     * for probes.
+     *
+     * @return true if the user has consented to the required Bluetooth permissions.
+     */
+    private fun startScanIfPermitted() : Boolean {
+        val hasPerms = EasyPermissions.hasPermissions(
+            context = this,
+            perms = COMBUSTION_CONSENTING_PERMISSIONS
+        )
+
+        if(hasPerms) {
+            // We have the permissions we need, so start scanning for devices.
+            DeviceManager.instance.startScanningForProbes()
+
+            // The following call adds a simulated probe.  The simulated probe will be published
+            // as a ProbeDiscoveredEvent.ProbeDiscovered event.  It produces simulated
+            // temperature updates that are delivered through its state flow.  Note the serial
+            // number is random and the simulated probe does not support data upload.
+            //
+            // DeviceManager.instance.addSimulatedProbe()
+            // DeviceManager.instance.addSimulatedProbe()
+            // DeviceManager.instance.addSimulatedProbe()
+        }
+
+        return hasPerms
+    }
+
+    /**
+     * This function checks if the app has the Bluetooth permissions needed to start scanning
+     * for probes.  If it does have the permissions, then scanning is started.  Otherwise, it
+     * uses EasyPermissions to request the necessary permissions from the user.
+     *
+     * See more on how to use EasyPermissions here:
+     *      https://github.com/VMadalin/easypermissions-ktx
+     *
+     * @see startScanIfPermitted
+     * @see EasyPermissions.requestPermissions
+     */
+    private fun tryStartScan() {
+        if(!startScanIfPermitted()) {
+            EasyPermissions.requestPermissions(
+                host = this,
+                rationale = getString(R.string.permissions_rationale),
+                requestCode = COMBUSTION_PERMISSIONS_REQUEST,
+                perms = COMBUSTION_CONSENTING_PERMISSIONS
+            )
+        }
+    }
+
+    /**
+     * Given the passed in CSV data, this function saves the data to disk and creates an intent
+     * so that it can be shared to other applications.
+     *
+     * @param fileName Suggested file name
+     * @param fileData The data to be saved to the file and then shared.
+     */
+    private fun shareTextData(fileName: String, fileData: String) {
+        try {
+            val myPath = File(filesDir, "csv")
+            if (!myPath.exists()) {
+                myPath.mkdir()
+            }
+            val myFile = File(myPath, fileName)
+
+            // write the file here, e.g.
+            FileOutputStream(myFile).use { stream ->
+                stream.write(fileData.toByteArray())
+            }
+
+            // here, com.example.myapp.fileprovider should match the file provider in your manifest
+            val contentUri = getUriForFile(
+                applicationContext,
+                "inc.combustion.example.fileprovider",
+                myFile
+            )
+
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+                type = "text/csv"
+                putExtra(Intent.EXTRA_SUBJECT, fileName)
+                putExtra(Intent.EXTRA_STREAM, contentUri)
+            }
+            startActivity(Intent.createChooser(intent, "Export Probe CSV"))
+        } catch (e: Exception) {
+            Log.d(LOG_TAG, "Writing csv failed: $e")
+            val toast = Toast.makeText(this.applicationContext, "Unable to Share Data", Toast.LENGTH_LONG)
+            toast.show()
+        }
+    }
+}
+
+================================================================================
+FILE: app/src/main/java/inc/combustion/example/MainScreen.kt
+================================================================================
+/*
+ * Project: Combustion Inc. Android Example
+ * File: MainScreen.kt
+ * Author: https://github.com/miwright2
+ *
+ * MIT License
+ *
+ * Copyright (c) 2022. Combustion Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+package inc.combustion.example
+
+import androidx.compose.material.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavHostController
+import androidx.navigation.NavType
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import inc.combustion.example.components.ProbeState
+import inc.combustion.example.details.DetailsScreen
+import inc.combustion.example.devices.DevicesScreen
+import inc.combustion.example.settings.SettingsScreen
+import inc.combustion.example.theme.CombustionIncEngineeringTheme
+
+sealed class AppScreen(val route: String, val title: String) {
+    object Devices : AppScreen(route = "devices", title = "Devices")
+    object Details : AppScreen(route = "details", title = "Details")
+    object Settings : AppScreen(route = "settings", title = "Settings")
+}
+
+class AppState(
+    val scaffoldState: ScaffoldState,
+    val navController: NavHostController,
+    val isScanning: State<Boolean>,
+    val bluetoothIsOn: State<Boolean>,
+    val onShareTextData: (String, String) -> Unit,
+    val showMeasurements: MutableState<Boolean> = mutableStateOf(false),
+    val showPlot: MutableState<Boolean> = mutableStateOf(false),
+    val showDetails: MutableState<Boolean> = mutableStateOf(false),
+    val showInstantRead: MutableState<Boolean> = mutableStateOf(true),
+    val showTemperatures: MutableState<Boolean> = mutableStateOf(true),
+    val showPrediction: MutableState<Boolean> = mutableStateOf(true),
+    val units: MutableState<Units> = mutableStateOf(Units.FAHRENHEIT)
+) {
+    enum class Units(val string: String) {
+        FAHRENHEIT("Fahrenheit"),
+        CELSIUS("Celsius")
+    }
+
+    val noDevicesReasonString: String
+        get() = if(!bluetoothIsOn.value) {
+                    "Please Turn On Bluetooth..."
+                }
+                else if(!isScanning.value) {
+                    "Please Turn On Scanning..."
+                }
+                else {
+                    "Searching..."
+                }
+
+    /**
+     * Converts the input temperature in Celsius to the user's current units preference
+     * @param temperature Temperature in C
+     * @return temperature in preferred units.
+     */
+    fun toPreferredTemperatureUnits(temperature: Double) : Double {
+        return if(units.value == Units.CELSIUS)
+            temperature
+        else
+            (temperature * 1.8) + 32.0
+    }
+
+    /**
+     * Converts the input temperature in the user's current units preference to Celsius.
+     * @param temperature Temperature in user's current units preference
+     * @return temperature in Celsius
+     */
+    fun fromPreferredTemperatureUnits(temperature: Double) : Double {
+        return if(units.value == Units.CELSIUS)
+            temperature
+        else
+            (temperature - 32.0) * (1.0 / 1.8)
+    }
+
+    fun cycleUnits() {
+        units.value = when(units.value) {
+            Units.FAHRENHEIT -> Units.CELSIUS
+            Units.CELSIUS -> Units.FAHRENHEIT
+        }
+    }
+
+    @Composable
+    fun NavHost(modifier: Modifier) {
+        androidx.navigation.compose.NavHost(
+            navController,
+            startDestination = AppScreen.Devices.route,
+            modifier
+        ) {
+            val appState = this@AppState
+            composable(AppScreen.Settings.route) {
+                SettingsScreen(appState)
+            }
+            composable(AppScreen.Devices.route) {
+                DevicesScreen(appState)
+            }
+            composable(
+                route = AppScreen.Details.route + "/{serialNumber}",
+                arguments = listOf(navArgument(name = "serialNumber") {
+                    type = NavType.StringType
+                })
+            ) { entry ->
+                val serialNumber = entry.arguments?.getString("serialNumber")
+                DetailsScreen(appState = appState, serialNumber = serialNumber)
+            }
+        }
+    }
+
+    fun navigateToDetails(serialNumber: String) {
+        onNavigate(AppScreen.Details.route + "/$serialNumber")
+    }
+
+    fun navigateToSettings() {
+        onNavigate(AppScreen.Settings.route)
+    }
+
+    fun navigateBack() {
+        navController.navigateUp()
+    }
+
+    private fun onNavigate(route: String) {
+        navController.navigate(route) {
+            // Pop up to the start destination of the graph to
+            // avoid building up a large stack of destinations
+            // on the back stack as users select items
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
+            // Avoid multiple copies of the same destination when
+            // re-selecting the same item
+            launchSingleTop = true
+            // Restore state when re-selecting a previously selected item
+            restoreState = true
+        }
+    }
+}
+
+@Composable
+fun rememberAppState(
+    isScanning: State<Boolean>,
+    bluetoothIsOn: State<Boolean>,
+    onShareTextData: (String, String) -> Unit,
+    scaffoldState: ScaffoldState = rememberScaffoldState(),
+    navController: NavHostController = rememberNavController(),
+) = remember(
+    scaffoldState,
+    navController,
+    isScanning,
+    onShareTextData,
+    bluetoothIsOn
+) {
+    AppState(
+        scaffoldState = scaffoldState,
+        navController = navController,
+        onShareTextData = onShareTextData,
+        isScanning = isScanning,
+        bluetoothIsOn = bluetoothIsOn
+    )
+}
+
+@Composable
+fun MainScreen(
+    isScanning: State<Boolean>,
+    bluetoothIsOn: State<Boolean>,
+    onShareTextData: (String, String) -> Unit
+) {
+    CombustionIncEngineeringTheme(darkTheme = true) {
+
+        val appState = rememberAppState(isScanning, bluetoothIsOn, onShareTextData)
+
+        appState.NavHost(modifier = Modifier)
+    }
+}
+
+================================================================================
+FILE: app/src/main/java/inc/combustion/example/details/CookingDashboard.kt
+================================================================================
+package inc.combustion.example.details
+
+import android.graphics.Typeface
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.github.mikephil.charting.charts.LineChart
+import com.github.mikephil.charting.components.LimitLine
+import com.github.mikephil.charting.components.XAxis
+import com.github.mikephil.charting.components.YAxis
+import com.github.mikephil.charting.data.Entry
+import com.github.mikephil.charting.data.LineData
+import com.github.mikephil.charting.data.LineDataSet
+import inc.combustion.example.CarryoverPredictor
+import inc.combustion.example.MeatType
+import inc.combustion.example.R
+import inc.combustion.example.RestingEnvironment
+import inc.combustion.example.components.GlidePathSample
+import inc.combustion.example.components.ProbeState
+import inc.combustion.example.prediction.PhysicsPredictor
+import inc.combustion.example.theme.Combustion_Red
+import inc.combustion.example.theme.Combustion_Yellow
+import inc.combustion.framework.ble.device.MeatMaterials
+import inc.combustion.framework.service.LoggedProbeDataPoint
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+private data class ComputedChartPoint(
+    val xMin: Float,
+    val coreDisplay: Float,
+    val surfDisplay: Float,
+    val peakDisplay: Float,
+    val pullDisplay: Float
+)
+
+@Composable
+fun CookingDashboard(
+    probeState: ProbeState,
+    plotData: List<LoggedProbeDataPoint> = emptyList(),
+    recordCount: Int = 0,
+    onSetTargetTempClick: () -> Unit = {},
+    onExportCsvClick: () -> Unit = {},
+    onMeatSelected: (MeatType) -> Unit
+) {
+    val selectedMeat = probeState.selectedMeatType.value
+    val v5Material = selectedMeat.toMeatMaterial()
+
+    val effectiveTargetC = probeState.getEffectiveTargetTempC()
+    val displayTargetTemp = probeState.toDisplayTemperature(effectiveTargetC).roundToInt()
+
+    val predictedString = probeState.suggestedPullTemp.value
+    val solverMode = probeState.solverModeLabel.value
+    var zoneDisplay = "---"
+    var suggestedPullCenterDisplay: Double? = null
+
+    if (solverMode == "COLD") {
+        zoneDisplay = "Heating..."
+    } else if (predictedString != "---") {
+        try {
+            val centerVal = predictedString.toDouble()
+            if (centerVal > 5.0) {
+                suggestedPullCenterDisplay = centerVal
+                val maxPull = minOf((centerVal + 1.0).roundToInt(), displayTargetTemp)
+                val minPull = minOf((centerVal - 1.0).roundToInt(), maxPull - 1)
+                zoneDisplay = "$minPull° – $maxPull°"
+            }
+        } catch (_: Exception) {
+            zoneDisplay = "---"
+        }
+    }
+
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        elevation = 8.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(16.dp),
+        backgroundColor = MaterialTheme.colors.surface
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = "GLIDE PATH ENGINE",
+                style = MaterialTheme.typography.overline,
+                color = Color.Gray,
+                letterSpacing = 2.sp
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Hero Current -> Pull Zone Readout
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "${probeState.coreTemperature.value}°",
+                        style = MaterialTheme.typography.h3,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text("CURRENT", style = MaterialTheme.typography.caption, color = Color(0xFFB0B8C1))
+                }
+
+                Text(
+                    text = "➜",
+                    fontSize = 24.sp,
+                    color = Combustion_Yellow
+                )
+
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = zoneDisplay,
+                        style = MaterialTheme.typography.h4,
+                        fontWeight = FontWeight.Bold,
+                        color = Combustion_Red
+                    )
+                    Text("PULL ZONE", style = MaterialTheme.typography.caption, color = Combustion_Red)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // High-Visibility Action Banner + Audible Pull Alarm
+            PullStatusBanner(
+                probeState = probeState,
+                temperaturesCelsius = probeState.temperaturesCelsius.toList(),
+                coreIndex = probeState.coreIndexState.value,
+                surfaceIndex = probeState.surfaceIndexState.value,
+                currentCoreTempC = probeState.rawCoreTemperatureC.value,
+                ambientTempC = probeState.rawAmbientTemperatureC.value,
+                targetTempC = effectiveTargetC,
+                displayTargetTemp = displayTargetTemp,
+                zoneDisplay = zoneDisplay,
+                suggestedPullCenterDisplay = suggestedPullCenterDisplay,
+                meatType = v5Material,
+                restingEnvironment = probeState.selectedRestingEnvironment.value,
+                surfaceMoisturePhi = probeState.surfaceMoisturePhiState.value,
+                effectiveDiffusivity = probeState.effectiveDiffusivityState.value,
+                isOrthogonalHeating = probeState.isOrthogonalHeatingState.value,
+                orthogonalHalfThicknessM = probeState.estimatedHalfThicknessMetersState.value,
+                coreHeatingRateCPerS = probeState.coreHeatingRateCPerSState.value,
+                isRestingMode = probeState.isRestingModeState.value
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Target Doneness Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF23272D), shape = RoundedCornerShape(10.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "TARGET DONENESS",
+                        style = MaterialTheme.typography.overline,
+                        color = Color(0xFFB0B8C1)
+                    )
+                    Text(
+                        text = "${displayTargetTemp}°",
+                        style = MaterialTheme.typography.h5,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+
+                Button(
+                    onClick = onSetTargetTempClick,
+                    colors = ButtonDefaults.buttonColors(
+                        backgroundColor = Combustion_Red,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .heightIn(min = 46.dp)
+                        .testTag("set_target_temp_button")
+                ) {
+                    Text(
+                        text = "Set Target Temp",
+                        style = MaterialTheme.typography.button,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Clean 2-Tile Summary (Resting Peak + Food Safety)
+            CleanSummaryRow(probeState = probeState)
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            GlidePathRealTimeChart(
+                probeState = probeState,
+                plotData = plotData,
+                targetTempC = effectiveTargetC
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Text(
+                text = "Protein / Fat Class:",
+                style = MaterialTheme.typography.body2,
+                color = Color.Gray
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            val meatClasses = listOf(
+                MeatType.BEEF,
+                MeatType.MARBLED_BEEF,
+                MeatType.PORK,
+                MeatType.POULTRY,
+                MeatType.FISH
+            )
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    meatClasses.take(3).forEach { meat ->
+                        Box(modifier = Modifier.weight(1f)) {
+                            MeatButton(
+                                icon = meat.icon,
+                                label = meat.shortLabel,
+                                isSelected = selectedMeat == meat,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("meat_chip_${meat.name.lowercase(Locale.US)}")
+                            ) {
+                                onMeatSelected(meat)
+                                probeState.effectiveDiffusivityState.value = meat.diffusivity
+                                probeState.recalculateCarryover()
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    meatClasses.drop(3).forEach { meat ->
+                        Box(modifier = Modifier.weight(1f)) {
+                            MeatButton(
+                                icon = meat.icon,
+                                label = meat.shortLabel,
+                                isSelected = selectedMeat == meat,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("meat_chip_${meat.name.lowercase(Locale.US)}")
+                            ) {
+                                onMeatSelected(meat)
+                                probeState.effectiveDiffusivityState.value = meat.diffusivity
+                                probeState.recalculateCarryover()
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Text(
+                text = "Resting Setup:",
+                style = MaterialTheme.typography.body2,
+                color = Color.Gray
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            val restingPresets = RestingEnvironment.values().toList()
+            val currentRestingEnv = probeState.selectedRestingEnvironment.value
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    restingPresets.take(3).forEach { env ->
+                        Box(modifier = Modifier.weight(1f)) {
+                            RestingEnvironmentChip(
+                                environment = env,
+                                isSelected = currentRestingEnv == env,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("resting_preset_${env.name.lowercase(Locale.US)}")
+                            ) {
+                                probeState.selectRestingEnvironment(env)
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    restingPresets.drop(3).forEach { env ->
+                        Box(modifier = Modifier.weight(1f)) {
+                            RestingEnvironmentChip(
+                                environment = env,
+                                isSelected = currentRestingEnv == env,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("resting_preset_${env.name.lowercase(Locale.US)}")
+                            ) {
+                                probeState.selectRestingEnvironment(env)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            val exportLabel = if (recordCount > 0) {
+                "Export Cook CSV ($recordCount Logs)"
+            } else {
+                "Export Live Snapshot CSV"
+            }
+
+            Button(
+                onClick = onExportCsvClick,
+                colors = ButtonDefaults.buttonColors(
+                    backgroundColor = Combustion_Yellow,
+                    contentColor = Color.Black
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("export_csv_button")
+            ) {
+                Icon(
+                    painter = painterResource(id = R.drawable.ic_share_24),
+                    contentDescription = "Export CSV",
+                    tint = Color.Black,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = exportLabel,
+                    style = MaterialTheme.typography.button,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.Black
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PullStatusBanner(
+    probeState: ProbeState,
+    temperaturesCelsius: List<Double>,
+    coreIndex: Int,
+    surfaceIndex: Int,
+    currentCoreTempC: Double,
+    ambientTempC: Double,
+    targetTempC: Double,
+    displayTargetTemp: Int,
+    zoneDisplay: String,
+    suggestedPullCenterDisplay: Double?,
+    meatType: MeatMaterials,
+    restingEnvironment: RestingEnvironment,
+    surfaceMoisturePhi: Double,
+    effectiveDiffusivity: Double,
+    isOrthogonalHeating: Boolean,
+    orthogonalHalfThicknessM: Double,
+    coreHeatingRateCPerS: Double,
+    isRestingMode: Boolean
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val predictor = remember { PhysicsPredictor() }
+
+    var secondsToPull by remember { mutableStateOf<Long?>(null) }
+    var alarmMuted by remember(displayTargetTemp) { mutableStateOf(false) }
+
+    LaunchedEffect(
+        currentCoreTempC,
+        ambientTempC,
+        targetTempC,
+        meatType,
+        restingEnvironment,
+        surfaceMoisturePhi,
+        effectiveDiffusivity,
+        isOrthogonalHeating,
+        isRestingMode,
+        coreIndex,
+        surfaceIndex
+    ) {
+        if (isRestingMode) {
+            secondsToPull = 0L
+        } else if (currentCoreTempC > 0.0 && ambientTempC > 30.0) {
+            secondsToPull = predictor.predictSecondsToPull(
+                temperaturesCelsius = temperaturesCelsius,
+                coreIndex = coreIndex,
+                surfaceIndex = surfaceIndex,
+                ambientTempC = ambientTempC,
+                targetTempC = targetTempC,
+                meatType = meatType,
+                isWrapped = restingEnvironment.isInsulated,
+                customDiffusivity = effectiveDiffusivity,
+                restingEnvironment = restingEnvironment,
+                initialSurfaceMoisturePhi = surfaceMoisturePhi,
+                isOrthogonalHeating = isOrthogonalHeating,
+                orthogonalHalfThicknessM = orthogonalHalfThicknessM,
+                coreHeatingRateCPerS = coreHeatingRateCPerS,
+                isRestingMode = false
+            )
+        } else {
+            secondsToPull = null
+        }
+    }
+
+    val currentDisplayTemp = probeState.toDisplayTemperature(currentCoreTempC)
+    val predictedPeakC = probeState.rawPredictedRestingPeakC.value
+    val isInPullZone = !isRestingMode &&
+        currentCoreTempC > 25.0 &&
+        (
+            secondsToPull == 0L ||
+                (predictedPeakC >= targetTempC - 0.15) ||
+                (suggestedPullCenterDisplay != null && currentDisplayTemp >= suggestedPullCenterDisplay - 0.5)
+            )
+
+    val isApproachingPull = !isRestingMode && !isInPullZone && (
+        (secondsToPull != null && secondsToPull in 1L..180L) ||
+            (suggestedPullCenterDisplay != null && currentDisplayTemp >= suggestedPullCenterDisplay - 3.0)
+        )
+
+    // Repeat audible pull alarm every 20 seconds while in PULL NOW state unless muted
+    LaunchedEffect(isInPullZone, alarmMuted) {
+        if (isInPullZone && !alarmMuted) {
+            while (true) {
+                PullAlarmManager.triggerPullChime(context, scope, force = false)
+                delay(5_000L)
+            }
+        } else if (!isInPullZone) {
+            alarmMuted = false
+            PullAlarmManager.resetCooldown()
+        }
+    }
+
+    val pulseTransition = rememberInfiniteTransition(label = "pull_pulse")
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = if (isInPullZone) 0.72f else 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 650),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pull_alpha"
+    )
+
+    val bannerBg by animateColorAsState(
+        targetValue = when {
+            isInPullZone -> Combustion_Red
+            isApproachingPull -> Combustion_Yellow
+            isRestingMode -> Color(0xFF1B3A2F)
+            else -> Color(0xFF23272D)
+        },
+        label = "banner_bg"
+    )
+
+    val headlineColor = when {
+        isInPullZone -> Color.White
+        isApproachingPull -> Color.Black
+        isRestingMode -> Color(0xFF69F0AE)
+        else -> Color.White
+    }
+
+    val subColor = when {
+        isInPullZone -> Color(0xFFFFEBEE)
+        isApproachingPull -> Color(0xFF212121)
+        else -> Color(0xFFB0B8C1)
+    }
+
+    val headlineText: String
+    val subText: String
+    when {
+        isRestingMode -> {
+            headlineText = if (probeState.solverModeLabel.value == "POST-PEAK") {
+                "REST COMPLETE"
+            } else {
+                "RESTING — TRACKING PEAK"
+            }
+            subText = "Target ${displayTargetTemp}° • Projected Peak ${probeState.predictedRestingPeakTemp.value}°"
+        }
+        isInPullZone -> {
+            headlineText = "PULL NOW!"
+            subText = "Carryover will reach ${displayTargetTemp}° target"
+        }
+        isApproachingPull -> {
+            val minsLeft = ((secondsToPull ?: 60L) / 60L).coerceAtLeast(1L)
+            headlineText = "GET READY TO PULL (~${minsLeft} MIN)"
+            subText = "Approaching ${zoneDisplay} pull zone"
+        }
+        secondsToPull == -1L -> {
+            headlineText = "OVEN TEMP BELOW TARGET"
+            subText = "Raise cooker temp above ${displayTargetTemp}°"
+        }
+        secondsToPull != null -> {
+            val etaSecs = secondsToPull ?: 0L
+            if (etaSecs > 0L) {
+                val hours = etaSecs / 3600L
+                val minutes = (etaSecs % 3600L) / 60L
+            headlineText = if (hours > 0L) {
+                "EST. TIME TO PULL: ${hours}h ${minutes}m"
+            } else {
+                "EST. TIME TO PULL: ${minutes} min"
+            }
+                subText = "Pull at ${zoneDisplay} to finish at ${displayTargetTemp}°"
+            } else {
+                headlineText = "WARMING UP..."
+                subText = "Waiting for heat gradient to stabilize"
+            }
+        }
+        else -> {
+            headlineText = "WARMING UP..."
+            subText = "Waiting for heat gradient to stabilize"
+        }
+    }
+
+    Surface(
+        color = bannerBg,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(pulseAlpha)
+            .testTag("pull_status_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = headlineText,
+                    style = MaterialTheme.typography.subtitle1,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = headlineColor
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subText,
+                    style = MaterialTheme.typography.caption,
+                    color = subColor
+                )
+            }
+
+            IconButton(
+                onClick = {
+                    if (isInPullZone) {
+                        alarmMuted = !alarmMuted
+                        if (!alarmMuted) {
+                            PullAlarmManager.triggerPullChime(context, scope, force = true)
+                        }
+                    } else {
+                        PullAlarmManager.triggerPullChime(context, scope, force = true)
+                    }
+                },
+                modifier = Modifier.size(40.dp)
+            ) {
+                Icon(
+                    imageVector = if (alarmMuted) Icons.Filled.NotificationsOff else Icons.Filled.NotificationsActive,
+                    contentDescription = if (alarmMuted) "Unmute Pull Alarm" else "Test or Mute Pull Alarm",
+                    tint = headlineColor
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CleanSummaryRow(probeState: ProbeState) {
+    val selectedMeat = probeState.selectedMeatType.value
+    val targetLog10 = selectedMeat.targetSalmonellaLog10
+    val liveLog10 = probeState.livePasteurizationLog10.value
+    val restLog10 = probeState.projectedRestPasteurizationLog10.value
+
+    val safetyStatusLabel: String
+    val safetyBadgeColor: Color
+    when {
+        liveLog10 >= targetLog10 -> {
+            safetyStatusLabel = "PASTEURIZED"
+            safetyBadgeColor = Color(0xFF00C853)
+        }
+        restLog10 >= targetLog10 -> {
+            safetyStatusLabel = "SAFE AT REST"
+            safetyBadgeColor = Combustion_Yellow
+        }
+        else -> {
+            safetyStatusLabel = "COOKING"
+            safetyBadgeColor = Color(0xFF90A4AE)
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("physics_telemetry_summary_panel"),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Tile 1: Resting Peak & Time to Peak
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .background(Color(0xFF23272D), shape = RoundedCornerShape(10.dp))
+                .padding(12.dp)
+        ) {
+            Text(
+                text = "EST. RESTING PEAK",
+                style = MaterialTheme.typography.overline,
+                color = Color(0xFFB0B8C1)
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = if (probeState.predictedRestingPeakTemp.value == "---") {
+                    "---"
+                } else {
+                    "${probeState.predictedRestingPeakTemp.value}°"
+                },
+                style = MaterialTheme.typography.h5,
+                fontWeight = FontWeight.Bold,
+                color = Combustion_Yellow
+            )
+            Text(
+                text = "Peaks in ${probeState.timeToPeakMinutes.value}",
+                style = MaterialTheme.typography.caption,
+                color = Color(0xFFD5DCE2)
+            )
+        }
+
+        // Tile 2: Food Safety (FSIS Log-Kill)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .background(Color(0xFF23272D), shape = RoundedCornerShape(10.dp))
+                .padding(12.dp)
+        ) {
+            Text(
+                text = "FOOD SAFETY",
+                style = MaterialTheme.typography.overline,
+                color = Color(0xFFB0B8C1)
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = safetyStatusLabel,
+                style = MaterialTheme.typography.h6,
+                fontWeight = FontWeight.Bold,
+                color = safetyBadgeColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = String.format(Locale.US, "%.1f / %.1f log₁₀ kill", restLog10, targetLog10),
+                style = MaterialTheme.typography.caption,
+                color = Color(0xFFD5DCE2)
+            )
+        }
+    }
+}
+
+@Composable
+fun GlidePathRealTimeChart(
+    probeState: ProbeState,
+    plotData: List<LoggedProbeDataPoint>,
+    targetTempC: Double
+) {
+    val historyVersion = probeState.historyVersion.value
+    val selectedMeat = probeState.selectedMeatType.value
+    val restingEnv = probeState.selectedRestingEnvironment.value
+    val liveSamples = probeState.glidePathHistory.toList()
+    val loggedSnapshot = plotData.toList()
+    val effectiveAlpha = probeState.effectiveDiffusivityState.value
+    val surfacePhi = probeState.surfaceMoisturePhiState.value
+
+    val computedPoints by produceState<List<ComputedChartPoint>>(
+        initialValue = emptyList(),
+        loggedSnapshot.size,
+        liveSamples.size,
+        historyVersion,
+        selectedMeat,
+        restingEnv,
+        targetTempC
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val predictor = CarryoverPredictor()
+            val merged = ArrayList<GlidePathSample>()
+
+            if (loggedSnapshot.isNotEmpty()) {
+                val step = max(1, loggedSnapshot.size / 90)
+                var idx = 0
+                while (idx < loggedSnapshot.size) {
+                    val dp = loggedSnapshot[idx]
+                    val coreIdx = dp.virtualCoreSensor.ordinal.coerceIn(0, 6)
+                    val surfIdx = (dp.virtualSurfaceSensor.ordinal + 3).coerceIn(coreIdx + 1, 7)
+                    val rawVals = dp.temperatures.values
+                    val spanCount = surfIdx - coreIdx + 1
+                    val prof = DoubleArray(spanCount) { i -> rawVals.getOrElse(coreIdx + i) { dp.virtualCoreTemperature } }
+                    val res = predictor.predictRestingTrajectory(
+                        profile = prof,
+                        radiusMeters = max(0.012, (surfIdx - coreIdx) * CarryoverPredictor.SENSOR_SPACING_METERS),
+                        alpha = effectiveAlpha,
+                        meatType = selectedMeat,
+                        restingEnvironment = restingEnv,
+                        surfaceMoisturePhi = surfacePhi,
+                        targetTempC = targetTempC
+                    )
+                    merged.add(
+                        GlidePathSample(
+                            timestampMs = dp.timestamp.time,
+                            temperaturesC = DoubleArray(8) { i -> rawVals.getOrElse(i) { 0.0 } },
+                            coreIndex = coreIdx,
+                            surfaceIndex = surfIdx,
+                            coreTempC = dp.virtualCoreTemperature,
+                            surfaceTempC = dp.virtualSurfaceTemperature,
+                            effectiveAlpha = effectiveAlpha,
+                            predictedPeakCoreC = res.peakCoreTempC,
+                            suggestedPullTempC = res.pullTempC
+                        )
+                    )
+                    idx += step
+                }
+                val lastLogTime = loggedSnapshot.last().timestamp.time
+                liveSamples.filter { it.timestampMs > lastLogTime }.forEach { merged.add(it) }
+            } else {
+                merged.addAll(liveSamples)
+            }
+
+            if (merged.isEmpty()) return@withContext emptyList()
+
+            val startMs = merged.first().timestampMs
+            var lastX = -1f
+            merged.map { sample ->
+                val rawMin = ((sample.timestampMs - startMs) / 60000.0f)
+                val xVal = if (lastX >= 0f && rawMin <= lastX) lastX + 0.02f else rawMin
+                lastX = xVal
+                val pullAdjustedC = targetTempC - (sample.predictedPeakCoreC - sample.coreTempC).coerceAtLeast(0.0)
+                ComputedChartPoint(
+                    xMin = xVal,
+                    coreDisplay = probeState.toDisplayTemperature(sample.coreTempC).toFloat(),
+                    surfDisplay = probeState.toDisplayTemperature(sample.surfaceTempC).toFloat(),
+                    peakDisplay = probeState.toDisplayTemperature(sample.predictedPeakCoreC).toFloat(),
+                    pullDisplay = probeState.toDisplayTemperature(pullAdjustedC).toFloat()
+                )
+            }
+        }
+    }
+
+    Card(
+        elevation = 4.dp,
+        shape = RoundedCornerShape(12.dp),
+        backgroundColor = Color(0xFF141619),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("glide_path_realtime_chart_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "TEMPERATURE & PULL CURVE",
+                    style = MaterialTheme.typography.overline,
+                    color = Color(0xFFB0B8C1),
+                    letterSpacing = 1.2.sp
+                )
+                Text(
+                    text = if (computedPoints.isNotEmpty()) "${computedPoints.size} pts" else "Live",
+                    style = MaterialTheme.typography.caption,
+                    color = Combustion_Yellow
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                ChartLegendChip(color = Color(0xFF00E5FF), label = "Core")
+                ChartLegendChip(color = Color(0xFFFF9100), label = "Surface")
+                ChartLegendChip(color = Combustion_Yellow, label = "Resting Peak")
+                ChartLegendChip(color = Combustion_Red, label = "Pull Zone")
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            if (computedPoints.isEmpty() && probeState.rawCoreTemperatureC.value <= 0.0) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(190.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Waiting for probe temperature...",
+                        style = MaterialTheme.typography.caption,
+                        color = Color.Gray
+                    )
+                }
+            } else {
+                AndroidView(
+                    factory = { context ->
+                        LineChart(context).apply {
+                            configureGlidePathChart(this)
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(210.dp)
+                        .testTag("glide_path_line_chart"),
+                    update = { chart ->
+                        updateGlidePathChartData(
+                            chart = chart,
+                            points = computedPoints,
+                            targetDisplay = probeState.toDisplayTemperature(targetTempC).toFloat()
+                        )
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChartLegendChip(
+    color: Color,
+    label: String
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .background(color = color, shape = CircleShape)
+        )
+        Spacer(modifier = Modifier.width(4.dp))
+        Text(
+            text = label,
+            fontSize = 10.sp,
+            color = Color(0xFFD5DCE2)
+        )
+    }
+}
+
+private fun configureGlidePathChart(chart: LineChart) {
+    val axisTextColor = Color(0xFFCFD8DC).toArgb()
+    val gridColor = Color(0xFF2A2E35).toArgb()
+
+    chart.description.isEnabled = true
+    chart.description.text = "Elapsed Time (min)"
+    chart.description.textColor = axisTextColor
+    chart.description.textSize = 10f
+
+    chart.setTouchEnabled(true)
+    chart.isDragEnabled = true
+    chart.setScaleEnabled(true)
+    chart.setPinchZoom(true)
+    chart.setDrawGridBackground(false)
+    chart.setBackgroundColor(Color.Transparent.toArgb())
+    chart.legend.isEnabled = false
+
+    chart.xAxis.apply {
+        position = XAxis.XAxisPosition.BOTTOM
+        typeface = Typeface.SANS_SERIF
+        textColor = axisTextColor
+        setDrawGridLines(true)
+        this.gridColor = gridColor
+        setAvoidFirstLastClipping(true)
+        granularity = 0.1f
+    }
+
+    chart.axisLeft.apply {
+        typeface = Typeface.SANS_SERIF
+        textColor = axisTextColor
+        setDrawGridLines(true)
+        this.gridColor = gridColor
+    }
+
+    chart.axisRight.isEnabled = false
+}
+
+private fun updateGlidePathChartData(
+    chart: LineChart,
+    points: List<ComputedChartPoint>,
+    targetDisplay: Float
+) {
+    if (points.isEmpty()) return
+
+    val coreEntries = ArrayList<Entry>(points.size + 1)
+    val surfaceEntries = ArrayList<Entry>(points.size + 1)
+    val peakEntries = ArrayList<Entry>(points.size + 1)
+    val pullTargetEntries = ArrayList<Entry>(points.size + 1)
+
+    for (pt in points) {
+        coreEntries.add(Entry(pt.xMin, pt.coreDisplay))
+        surfaceEntries.add(Entry(pt.xMin, pt.surfDisplay))
+        peakEntries.add(Entry(pt.xMin, pt.peakDisplay))
+        pullTargetEntries.add(Entry(pt.xMin, pt.pullDisplay))
+    }
+
+    if (coreEntries.size == 1) {
+        coreEntries.add(Entry(0.1f, coreEntries[0].y))
+        surfaceEntries.add(Entry(0.1f, surfaceEntries[0].y))
+        peakEntries.add(Entry(0.1f, peakEntries[0].y))
+        pullTargetEntries.add(Entry(0.1f, pullTargetEntries[0].y))
+    }
+
+    val coreColor = Color(0xFF00E5FF).toArgb()
+    val surfaceColor = Color(0xFFFF9100).toArgb()
+    val peakColor = Combustion_Yellow.toArgb()
+    val pullColor = Combustion_Red.toArgb()
+    val valueTextColor = Color.White.toArgb()
+
+    val coreDataSet = LineDataSet(coreEntries, "Core").apply {
+        axisDependency = YAxis.AxisDependency.LEFT
+        color = coreColor
+        lineWidth = 2.4f
+        setDrawCircles(false)
+        setDrawValues(false)
+        setDrawHighlightIndicators(false)
+        this.valueTextColor = valueTextColor
+    }
+
+    val surfaceDataSet = LineDataSet(surfaceEntries, "Surface").apply {
+        axisDependency = YAxis.AxisDependency.LEFT
+        color = surfaceColor
+        lineWidth = 1.8f
+        setDrawCircles(false)
+        setDrawValues(false)
+        setDrawHighlightIndicators(false)
+        this.valueTextColor = valueTextColor
+    }
+
+    val peakDataSet = LineDataSet(peakEntries, "Resting Peak").apply {
+        axisDependency = YAxis.AxisDependency.LEFT
+        color = peakColor
+        lineWidth = 2.6f
+        setDrawCircles(false)
+        setDrawValues(false)
+        setDrawHighlightIndicators(false)
+        setDrawFilled(true)
+        fillColor = peakColor
+        fillAlpha = 30
+        this.valueTextColor = valueTextColor
+    }
+
+    val pullDataSet = LineDataSet(pullTargetEntries, "Pull Target").apply {
+        axisDependency = YAxis.AxisDependency.LEFT
+        color = pullColor
+        lineWidth = 2.2f
+        enableDashedLine(14f, 8f, 0f)
+        setDrawCircles(false)
+        setDrawValues(false)
+        setDrawHighlightIndicators(false)
+        this.valueTextColor = valueTextColor
+    }
+
+    chart.axisLeft.removeAllLimitLines()
+    val targetLimitLine = LimitLine(targetDisplay, "Target ${targetDisplay.roundToInt()}°").apply {
+        lineWidth = 1.2f
+        lineColor = Color(0xFF90A4AE).toArgb()
+        enableDashedLine(8f, 6f, 0f)
+        labelPosition = LimitLine.LimitLabelPosition.RIGHT_TOP
+        textSize = 9f
+        textColor = Color(0xFFCFD8DC).toArgb()
+    }
+    chart.axisLeft.addLimitLine(targetLimitLine)
+
+    val lineData = LineData(coreDataSet, surfaceDataSet, peakDataSet, pullDataSet)
+    lineData.isHighlightEnabled = false
+    chart.data = lineData
+    chart.data.notifyDataChanged()
+    chart.notifyDataSetChanged()
+    chart.invalidate()
+}
+
+@Composable
+fun MeatButton(
+    icon: String,
+    label: String,
+    isSelected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val bgColor = if (isSelected) Combustion_Yellow else Color.Transparent
+    val textColor = if (isSelected) Color.Black else Color.LightGray
+    val borderColor = if (isSelected) Combustion_Yellow else Color.Gray
+
+    Button(
+        onClick = onClick,
+        colors = ButtonDefaults.buttonColors(backgroundColor = bgColor),
+        border = if (!isSelected) BorderStroke(1.dp, borderColor) else null,
+        shape = RoundedCornerShape(50),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+        modifier = modifier.heightIn(min = 46.dp)
+    ) {
+        Text(
+            text = "$icon $label",
+            color = textColor,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+fun RestingEnvironmentChip(
+    environment: RestingEnvironment,
+    isSelected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val bgColor = if (isSelected) Combustion_Red else Color(0xFF23272D)
+    val textColor = Color.White
+    val borderColor = if (isSelected) Combustion_Red else Color(0xFF454D57)
+
+    Button(
+        onClick = onClick,
+        colors = ButtonDefaults.buttonColors(backgroundColor = bgColor),
+        border = BorderStroke(1.dp, borderColor),
+        shape = RoundedCornerShape(10.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+        modifier = modifier.heightIn(min = 44.dp)
+    ) {
+        Text(
+            text = environment.shortLabel,
+            color = textColor,
+            fontSize = 12.sp,
+            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+================================================================================
+FILE: app/src/main/java/inc/combustion/example/details/DetailsScreen.kt
+================================================================================
+/*
+ * Project: Combustion Inc. Android Example
+ * File: DetailsScreen.kt
+ * Author: https://github.com/miwright2
+ *
+ * MIT License
+ *
+ * Copyright (c) 2022. Combustion Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+package inc.combustion.example.details
+
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.*
+import inc.combustion.example.AppState
+import inc.combustion.example.components.*
+import inc.combustion.framework.service.*
+import java.util.*
+import kotlin.math.roundToInt
+
+data class DetailsScreenState(
+    val serialNumber: String,
+    val probeState: ProbeState,
+    val probeData: SnapshotStateList<LoggedProbeDataPoint> = mutableStateListOf(),
+    val probeDataStartTimestamp: MutableState<Date>,
+    val measurementCardIsExpanded: MutableState<Boolean>,
+    val plotCardIsExpanded: MutableState<Boolean>,
+    val detailsCardIsExpanded: MutableState<Boolean>,
+    val instantReadCardIsExpanded: MutableState<Boolean>,
+    val temperaturesCardIsExpanded: MutableState<Boolean>,
+    val predictionsCardIsExpanded: MutableState<Boolean>,
+    val onGetTargetTemperatureC: () -> Double,
+    val onConnectClick: () -> Unit,
+    val onSetProbeColorClick: (ProbeColor) -> Unit,
+    val onSetProbeIDClick: (ProbeID) -> Unit,
+    val onShareClick: () -> Unit,
+    val onSetRemovalPredictionClick: (Int) -> Unit,
+    val onCancelPredictionClick: () -> Unit
+)
+
+@Composable
+fun DetailsScreen(appState: AppState, serialNumber: String?) {
+    val unitsConversion: (Double) -> Double = { celsius -> appState.toPreferredTemperatureUnits(celsius) }
+    val viewModel : DetailsViewModel = viewModel(factory = DetailsViewModel.Factory(DeviceManager.instance, serialNumber ?: "?", unitsConversion))
+
+    val screenState = DetailsScreenState(
+        serialNumber = viewModel.serialNumber,
+        probeState =  viewModel.probeState,
+        probeData = viewModel.probeData,
+        onGetTargetTemperatureC = { viewModel.predictionTargetTemperatureC },
+        probeDataStartTimestamp = viewModel.probeDataStartTimestamp,
+        measurementCardIsExpanded = appState.showMeasurements,
+        plotCardIsExpanded = appState.showPlot,
+        detailsCardIsExpanded = appState.showDetails,
+        instantReadCardIsExpanded = appState.showInstantRead,
+        temperaturesCardIsExpanded = appState.showTemperatures,
+        predictionsCardIsExpanded = appState.showPrediction,
+        onConnectClick =  { viewModel.toggleConnection() },
+        onSetProbeColorClick = { color -> viewModel.setProbeColor(color) },
+        onSetProbeIDClick = { id -> viewModel.setProbeID(id) },
+        onShareClick = { val (fileName, fileData) = viewModel.getShareData(); appState.onShareTextData(fileName, fileData) },
+        onSetRemovalPredictionClick = { viewModel.setRemovalPrediction(appState.fromPreferredTemperatureUnits(it.toDouble())) },
+        onCancelPredictionClick = { viewModel.cancelPrediction() }
+    )
+
+    DetailsContent(appState = appState, screenState = screenState)
+}
+
+@Composable
+fun DetailsContent(appState: AppState, screenState: DetailsScreenState) {
+    var showProbeColorDialog by remember { mutableStateOf(false) }
+    var showProbeIDDialog by remember { mutableStateOf(false) }
+    var showCancelPredictionDialog by remember { mutableStateOf(false) }
+    var showEnterSetpointDialog by remember { mutableStateOf(false) }
+
+    // --- DIALOG FIX: Convert between Index (Int) and Enum (Type) ---
+    
+    if (showProbeColorDialog) {
+        val colors = ProbeColor.values()
+        // Find the index of the current color (default to 0 if not found)
+        val currentIndex = colors.indexOfFirst { it.toString() == screenState.probeState.color.value }.let { if (it == -1) 0 else it }
+        
+        SingleSelectDialog(
+            title = "Select Probe Color",
+            optionsList = colors.map { it.toString() },
+            defaultSelected = currentIndex, // Passing Int
+            submitButtonText = "OK",
+            onSubmitButtonClick = { index ->
+                // Converting Int back to Enum
+                if (index in colors.indices) {
+                    screenState.onSetProbeColorClick(colors[index])
+                }
+                showProbeColorDialog = false
+            },
+            onDismissRequest = { showProbeColorDialog = false }
+        )
+    }
+
+    if (showProbeIDDialog) {
+        val ids = ProbeID.values()
+        // Find the index of the current ID
+        val currentIndex = ids.indexOfFirst { it.toString() == screenState.probeState.id.value }.let { if (it == -1) 0 else it }
+
+        SingleSelectDialog(
+            title = "Select Probe ID",
+            optionsList = ids.map { it.toString() },
+            defaultSelected = currentIndex, // Passing Int
+            submitButtonText = "OK",
+            onSubmitButtonClick = { index ->
+                 // Converting Int back to Enum
+                if (index in ids.indices) {
+                    screenState.onSetProbeIDClick(ids[index])
+                }
+                showProbeIDDialog = false
+            },
+            onDismissRequest = { showProbeIDDialog = false }
+        )
+    }
+    // -------------------------------------------------------------
+
+    if (showCancelPredictionDialog) {
+        ConfirmationDialog(
+            title = "Cancel Prediction?",
+            details = "Are you sure you want to cancel the current prediction?",
+            onYesClick = {
+                screenState.onCancelPredictionClick()
+                showCancelPredictionDialog = false
+            },
+            onDismiss = { showCancelPredictionDialog = false }
+        )
+    }
+
+    if (showEnterSetpointDialog) {
+        TemperatureSelectionDialog(
+            title = "Target Temperature", buttonText = "Set",
+            onButtonClick = screenState.onSetRemovalPredictionClick,
+            onDismissRequest = { showEnterSetpointDialog = false },
+            unitsString = if(appState.units.value == AppState.Units.FAHRENHEIT) "Fahrenheit" else "Celsius",
+            initialValue = appState.toPreferredTemperatureUnits(screenState.onGetTargetTemperatureC()).roundToInt(),
+            minValue = appState.toPreferredTemperatureUnits(DetailsViewModel.MINIMUM_PREDICTION_SETPOINT_CELSIUS).toInt(),
+            maxValue = appState.toPreferredTemperatureUnits(DetailsViewModel.MAXIMUM_PREDICTION_SETPOINT_CELSIUS).roundToInt()
+        )
+    }
+
+    AppScaffold(
+        title = screenState.serialNumber,
+        navigationIcon = { BackIconButton(onClick = { appState.navigateBack() }) },
+        actionIcons = {
+            ShareIconButton(enable = true, onClick = { screenState.onShareClick() })
+            ConnectionStateButton(probeState = screenState.probeState, onClick = screenState.onConnectClick)
+        },
+        appState = appState
+    ) {
+        if (!appState.isScanning.value || !appState.bluetoothIsOn.value) {
+            AppProgressIndicator(reason = appState.noDevicesReasonString)
+        } else {
+            LazyColumn {
+                item { TemperaturesCard(probeState = screenState.probeState, cardIsExpanded = screenState.temperaturesCardIsExpanded) }
+
+                // --- V3.5 GLIDE PATH DASHBOARD ---
+                item {
+                    CookingDashboard(
+                        probeState = screenState.probeState,
+                        plotData = screenState.probeData,
+                        recordCount = screenState.probeData.size,
+                        onSetTargetTempClick = { showEnterSetpointDialog = true },
+                        onExportCsvClick = { screenState.onShareClick() },
+                        onMeatSelected = { type -> screenState.probeState.selectedMeatType.value = type }
+                    )
+                }
+                // --------------------------------
+
+                item { PredictionsCard(probeState = screenState.probeState, cardIsExpanded = screenState.predictionsCardIsExpanded, onSetPredictionClick = { showEnterSetpointDialog = true }, onCancelPredictionClick = { showCancelPredictionDialog = true }) }
+                item { InstantReadCard(probeState = screenState.probeState, cardIsExpanded = screenState.instantReadCardIsExpanded) }
+                item { PlotCard(plotData = screenState.probeData, probeState = screenState.probeState, cardIsExpanded = screenState.plotCardIsExpanded, plotDataStartTimestamp = screenState.probeDataStartTimestamp) }
+                item { MeasurementsCard(probeState = screenState.probeState, cardIsExpanded = screenState.measurementCardIsExpanded) }
+                item { DetailsCard(probeState = screenState.probeState, cardIsExpanded = screenState.detailsCardIsExpanded, onSetProbeColorClick = { showProbeColorDialog = true }, onSetProbeIDClick = { showProbeIDDialog = true }) }
+            }
+        }
+    }
+}
+================================================================================
+FILE: app/src/main/java/inc/combustion/example/details/DetailsViewModel.kt
+================================================================================
+package inc.combustion.example.details
+
+import inc.combustion.example.prediction.CsvExportNaming
+
+import android.util.Log
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import inc.combustion.example.BuildConfig
+import inc.combustion.example.CarryoverPredictionResult
+import inc.combustion.example.CarryoverPredictor
+import inc.combustion.example.LOG_TAG
+import inc.combustion.example.components.ProbeState
+import inc.combustion.example.components.ThermalDoseIntegrator
+import inc.combustion.framework.service.*
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import java.util.*
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.max
+
+class DetailsViewModel (
+    val serialNumber: String,
+    private val deviceManager: DeviceManager,
+    temperatureUnitsConversion: (Double) -> Double
+) : ViewModel() {
+
+    private var collectJob: Job? = null
+    private var pendingTargetTemperatureC: Double? = null
+
+    val probeState = ProbeState(serialNumber, temperatureUnitsConversion)
+    val probeData = mutableStateListOf<LoggedProbeDataPoint>()
+    val probeDataStartTimestamp = mutableStateOf(Date())
+
+    val predictionTargetTemperatureC: Double
+        get() = probeState.getEffectiveTargetTempC()
+
+    companion object {
+        const val MINIMUM_PREDICTION_SETPOINT_CELSIUS = DeviceManager.MINIMUM_PREDICTION_SETPOINT_CELSIUS
+        const val MAXIMUM_PREDICTION_SETPOINT_CELSIUS = DeviceManager.MAXIMUM_PREDICTION_SETPOINT_CELSIUS
+    }
+
+    init {
+        updateProbeState(null)
+        viewModelScope.launch {
+            deviceManager.probeFlow(serialNumber)?.collect { it ->
+                val recordCount = deviceManager.recordsDownloaded(serialNumber)
+
+                updateProbeState(it)
+
+                if (it.connectionState == DeviceConnectionState.CONNECTED) {
+                    pendingTargetTemperatureC?.let { pendingC ->
+                        pendingTargetTemperatureC = null
+                        deviceManager.setRemovalPrediction(serialNumber, pendingC) { success ->
+                            if (!success) {
+                                Log.e(LOG_TAG, "Failed to send queued removal prediction $pendingC ($serialNumber)")
+                            }
+                        }
+                    }
+                }
+
+                if (it.uploadState is ProbeUploadState.ProbeUploadComplete) {
+                    if (collectJob == null) {
+                        probeData.clear()
+                        probeDataStartTimestamp.value = deviceManager.logStartTimestampForDevice(serialNumber)
+
+                        val flow = deviceManager.createLogFlowForDevice(serialNumber)
+                        collectJob = viewModelScope.launch {
+                            flow.collect { log ->
+                                probeData.add(log)
+                            }
+                        }
+                    }
+                } else {
+                    if (it.uploadState !is ProbeUploadState.ProbeUploadInProgress) {
+                        collectJob?.cancel()
+                        collectJob = null
+                    }
+
+                    if (recordCount > probeData.count()) {
+                        val logs = deviceManager.exportLogsForDevice(serialNumber)
+                        if (!logs.isNullOrEmpty()) {
+                            probeDataStartTimestamp.value = deviceManager.logStartTimestampForDevice(serialNumber)
+                            probeData.clear()
+                            probeData.addAll(logs)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    class Factory(
+        private val deviceManager: DeviceManager,
+        private val serialNumber: String,
+        private val temperatureUnitsConversion: (Double) -> Double
+    ) : ViewModelProvider.Factory {
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            if (modelClass.isAssignableFrom(DetailsViewModel::class.java)) {
+                @Suppress("UNCHECKED_CAST")
+                return DetailsViewModel(serialNumber, deviceManager, temperatureUnitsConversion) as T
+            }
+            throw IllegalArgumentException("Unknown ViewModel class")
+        }
+    }
+
+    fun toggleConnection() {
+        when (probeState.connectionState.value) {
+            ProbeState.ConnectionState.ADVERTISING_CONNECTABLE -> deviceManager.connect(serialNumber)
+            ProbeState.ConnectionState.CONNECTED -> deviceManager.disconnect(serialNumber)
+            else -> Log.d(LOG_TAG, "No toggle action $serialNumber is ${probeState.connectionState.value}")
+        }
+    }
+
+    fun setProbeColor(color: ProbeColor) {
+        deviceManager.setProbeColor(serialNumber, color) {
+            if (!it) Log.e(LOG_TAG, "Failed to set probe color ($serialNumber)")
+        }
+    }
+
+    fun setProbeID(id: ProbeID) {
+        deviceManager.setProbeID(serialNumber, id) {
+            if (!it) Log.e(LOG_TAG, "Failed to set probe ID ($serialNumber)")
+        }
+    }
+
+    private fun fitTauSeconds(samples: List<Pair<Double, Double>>): Double? {
+        val window = samples.takeLast(24).filter { it.second > 0.001 }
+        if (window.size < 8) return null
+        val n = window.size.toDouble()
+        var sumX = 0.0; var sumY = 0.0; var sumXX = 0.0; var sumXY = 0.0
+        for ((x, rate) in window) {
+            val y = ln(rate)
+            sumX += x; sumY += y; sumXX += x * x; sumXY += x * y
+        }
+        val denom = n * sumXX - sumX * sumX
+        if (abs(denom) < 1e-6) return null
+        val slope = (n * sumXY - sumX * sumY) / denom
+        return if (slope < -0.0005) -1.0 / slope else null
+    }
+
+    private fun slidingSlope(window: ArrayList<Pair<Double, Double>>, tSec: Double, coreC: Double): Double {
+        window.add(tSec to coreC)
+        while (window.size > 1 && (tSec - window.first().first) > 25.0) window.removeAt(0)
+        val n = window.size
+        if (n < 2) return 0.0
+        val span = window.last().first - window.first().first
+        if (span < 1.0) return 0.0
+        if (n < 3 || span < 10.0) return (window.last().second - window.first().second) / span
+        val t0 = window.first().first
+        var sumX = 0.0; var sumY = 0.0; var sumXX = 0.0; var sumXY = 0.0
+        for ((t, y) in window) {
+            val x = t - t0
+            sumX += x; sumY += y; sumXX += x * x; sumXY += x * y
+        }
+        val denom = n * sumXX - sumX * sumX
+        return if (abs(denom) > 1e-6) (n * sumXY - sumX * sumY) / denom else 0.0
+    }
+
+    private fun selectBestAxialProfile(rawVals: List<Double>, coreIdx: Int, surfIdx: Int, coreC: Double): Pair<DoubleArray, Double> {
+        val handleProfile = if (coreIdx < surfIdx && surfIdx in 0..7) {
+            DoubleArray(surfIdx - coreIdx + 1) { i -> rawVals.getOrElse(coreIdx + i) { coreC } }
+        } else null
+        val tipProfile = if (coreIdx > 0) {
+            DoubleArray(coreIdx + 1) { i -> rawVals.getOrElse(coreIdx - i) { coreC } }
+        } else null
+
+        val handleMax = handleProfile?.maxOrNull() ?: Double.NEGATIVE_INFINITY
+        val tipMax = tipProfile?.maxOrNull() ?: Double.NEGATIVE_INFINITY
+
+        return when {
+            handleProfile != null && handleMax >= tipMax ->
+                handleProfile to max(0.012, (handleProfile.size - 1) * CarryoverPredictor.SENSOR_SPACING_METERS)
+            tipProfile != null ->
+                tipProfile to max(0.012, (tipProfile.size - 1) * CarryoverPredictor.SENSOR_SPACING_METERS)
+            else ->
+                doubleArrayOf(coreC, coreC) to 0.012
+        }
+    }
+
+    fun getShareData(): Pair<String, String> {
+        val appVersionName = "${BuildConfig.APPLICATION_ID} ${BuildConfig.VERSION_NAME} ${BuildConfig.BUILD_TYPE}"
+        val probe = deviceManager.probe(probeState.serialNumber)
+        val logs = deviceManager.exportLogsForDevice(probeState.serialNumber)?.takeIf { it.isNotEmpty() }
+            ?: probeData.toList()
+
+        val csvVersion = 5
+        val sb = StringBuilder()
+        val serial = probe?.serialNumber ?: probeState.serialNumber
+        val firmwareVersion = probe?.fwVersion?.toString() ?: probeState.firmwareVersion.value ?: "UNKNOWN"
+        val hardwareVersion = probe?.hwRevision ?: probeState.hardwareRevision.value ?: "UNKNOWN"
+        val samplePeriod = probe?.sessionInfo?.samplePeriod ?: 0u
+        val frameworkVersion = "Android ${inc.combustion.framework.Combustion.FRAMEWORK_VERSION_NAME} ${inc.combustion.framework.Combustion.FRAMEWORK_BUILD_TYPE}"
+
+        val now = java.time.LocalDateTime.now()
+        val headerDateTimeFormatter = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+        val createdDateTime = now.format(headerDateTimeFormatter)
+
+        val meatType = probeState.selectedMeatType.value
+        val restingEnv = probeState.selectedRestingEnvironment.value
+        val isWrapped = restingEnv.isInsulated
+        val currentAlpha = probeState.effectiveDiffusivityState.value
+        val effectiveTargetC = probeState.getEffectiveTargetTempC()
+
+        sb.appendLine("Combustion Inc. Probe Data")
+        sb.appendLine("App: $appVersionName")
+        sb.appendLine("CSV version: $csvVersion")
+        sb.appendLine("Probe S/N: $serial")
+        sb.appendLine("Probe FW version: $firmwareVersion")
+        sb.appendLine("Probe HW revision: $hardwareVersion")
+        sb.appendLine("Framework: $frameworkVersion")
+        sb.appendLine("Sample Period: $samplePeriod")
+        sb.appendLine("Created: $createdDateTime")
+        sb.appendLine("Glide Path Meat Type: ${meatType.name} (${meatType.displayName})")
+        sb.appendLine("Resting Environment Preset: ${restingEnv.name} (${restingEnv.displayName})")
+        sb.appendLine("Solver Mode: ${probeState.solverModeLabel.value}")
+        sb.appendLine("Wrapped / Insulated: $isWrapped")
+        sb.appendLine(String.format(Locale.US, "Calibrated Effective Diffusivity (m2/s): %.4e", currentAlpha))
+        sb.appendLine(String.format(Locale.US, "Surface Moisture Factor (phi_w): %.3f", probeState.surfaceMoisturePhiState.value))
+        sb.appendLine("Current Suggested Pull Temp: ${probeState.suggestedPullTemp.value}")
+        sb.appendLine("Current Time To Peak: ${probeState.timeToPeakMinutes.value}")
+        sb.appendLine(
+            String.format(
+                Locale.US,
+                "USDA FSIS Salmonella Log10 Kill (Live -> Projected Post-Rest): %.2f -> %.2f",
+                probeState.livePasteurizationLog10.value,
+                probeState.projectedRestPasteurizationLog10.value
+            )
+        )
+        sb.appendLine(String.format(Locale.US, "Arrhenius Collagen Conversion (%%): %.2f", probeState.collagenConversionPct.value))
+        sb.appendLine()
+
+        sb.appendLine(
+            "Timestamp,SessionID,SequenceNumber,T1,T2,T3,T4,T5,T6,T7,T8," +
+                "VirtualCoreTemperature,VirtualSurfaceTemperature,VirtualAmbientTemperature," +
+                "EstimatedCoreTemperature,PredictionSetPoint,VirtualCoreSensor,VirtualSurfaceSensor," +
+                "VirtualAmbientSensor,PredictionState,PredictionMode,PredictionType,PredictionValueSeconds," +
+                "MeatType,IsWrapped,EffectiveDiffusivity_m2s,PredictedRestingPeakCoreC,PredictedCarryoverRiseC,SuggestedPullTempC," +
+                "RestingEnvironment,TimeToPeakMin,SurfaceMoisturePhi,PasteurizationLiveLog10,PasteurizationProjectedRestLog10,CollagenConversionPct,FlipOrLidEvent,SolverMode"
+        )
+
+        val predictor = CarryoverPredictor()
+
+        if (logs.isNotEmpty()) {
+            val startTime = logs.first().timestamp.time
+            var runningAlpha = meatType.diffusivity
+            var runningPhi = 0.85
+            var runningLiveLog10 = 0.0
+            var runningComeUpMin = 0.0
+            var runningIntactCollagen = 1.0
+            var prevTemps: DoubleArray? = null
+            var prevTimestampMs = startTime
+            var prevCoreC: Double? = null
+            var prevAmbC: Double? = null
+            var dCoreEma = 0.0
+            var recentCookingAmbC = 23.0
+            var orthoActive = false
+            var orthoEnterStreak = 0
+            var orthoExitStreak = 0
+            var inRest = false
+            var negAmbStreak = 0
+            var steadyHotStreak = 0
+            var restStartMs = 0L
+            var peakInRest = 0.0
+            var coolStreak = 0
+            var flatRestSecs = 0.0
+            var dCorePull = 0.01
+            var lAtPull = 0.014
+            val coreWindow = ArrayList<Pair<Double, Double>>()
+            val restSamples = ArrayList<Pair<Double, Double>>()
+
+            logs.forEach { dataPoint ->
+                val timestamp = dataPoint.timestamp.time
+                val elapsed = (timestamp - startTime) / 1000.0f
+                val dtSec = ((timestamp - prevTimestampMs) / 1000.0).coerceAtLeast(1.0)
+                val rawVals = dataPoint.temperatures.values
+
+                val coreIdx = dataPoint.virtualCoreSensor.ordinal.coerceIn(0, 6)
+                val surfIdx = (dataPoint.virtualSurfaceSensor.ordinal + 3).coerceIn(0, 7)
+                val coreTempC = dataPoint.virtualCoreTemperature
+                val surfTempC = dataPoint.virtualSurfaceTemperature
+                val ambTempC = dataPoint.virtualAmbientTemperature
+
+                val dAmbRaw = prevAmbC?.let { (ambTempC - it) / dtSec } ?: 0.0
+                dCoreEma = slidingSlope(coreWindow, elapsed.toDouble(), coreTempC)
+                if (!inRest) {
+                    recentCookingAmbC = if (prevAmbC == null) ambTempC else 0.25 * ambTempC + 0.75 * recentCookingAmbC
+                }
+
+                var maxIntC = coreTempC
+                for (k in 0..6) {
+                    val v = rawVals.getOrElse(k) { coreTempC }
+                    if (v > maxIntC) maxIntC = v
+                }
+
+                val vAxial = predictor.computeAxialConductionRateCPerS(rawVals, coreIdx, runningAlpha)
+                val vPerp = (dCoreEma - vAxial).coerceAtLeast(0.0)
+                val wantOrtho = (dCoreEma > 0.004) && (dCoreEma > 2.0 * max(vAxial, 0.0015)) && (ambTempC > coreTempC + 10.0)
+                if (wantOrtho) {
+                    orthoEnterStreak++; orthoExitStreak = 0
+                    if (orthoEnterStreak >= 3) orthoActive = true
+                } else {
+                    orthoExitStreak++; orthoEnterStreak = 0
+                    if (orthoExitStreak >= 5) orthoActive = false
+                }
+                val isOrtho = orthoActive
+
+                var rowEvent = "Steady Heat"
+                if (!inRest && coreTempC > 35.0 && dAmbRaw < -0.15) {
+                    negAmbStreak++
+                    if (negAmbStreak >= 2) {
+                        inRest = true
+                        restStartMs = timestamp
+                        steadyHotStreak = 0
+                        peakInRest = coreTempC
+                        coolStreak = 0
+                        flatRestSecs = 0.0
+                        dCorePull = max(dCoreEma, 0.005)
+                        lAtPull = predictor.buildOrthogonalSlabProfile(
+                            coreTempC = coreTempC,
+                            vPerpCPerS = max(vPerp, dCoreEma * 0.85),
+                            alpha = runningAlpha,
+                            ambientTempC = max(ambTempC, recentCookingAmbC),
+                            maxInternalTempC = maxIntC
+                        ).halfThicknessMeters
+                        restSamples.clear()
+                        rowEvent = "Removed / Resting"
+                    }
+                } else if (!inRest) {
+                    negAmbStreak = 0
+                    if (dAmbRaw < -0.35) rowEvent = "Lid Opened"
+                } else {
+                    if (dAmbRaw > -0.05 && ambTempC > surfTempC + 15.0) {
+                        steadyHotStreak++
+                    } else {
+                        steadyHotStreak = 0
+                    }
+
+                    if ((dAmbRaw > 0.25 && ambTempC > surfTempC + 20.0) || steadyHotStreak >= 3) {
+                        inRest = false
+                        negAmbStreak = 0
+                        steadyHotStreak = 0
+                        coolStreak = 0
+                        flatRestSecs = 0.0
+                        rowEvent = "Steady Heat"
+                    } else {
+                        if (coreTempC > peakInRest + 0.02) {
+                            peakInRest = coreTempC
+                            coolStreak = 0
+                            flatRestSecs = 0.0
+                        } else {
+                            if (coreTempC <= peakInRest - 0.10) coolStreak++ else coolStreak = 0
+                            if (dCoreEma <= 0.0005) flatRestSecs += dtSec else flatRestSecs = 0.0
+                        }
+                        val tRestSec = ((timestamp - restStartMs) / 1000.0).coerceAtLeast(0.0)
+                        if (dCoreEma > 0.001) {
+                            restSamples.add(tRestSec to dCoreEma)
+                            if (restSamples.size > 36) restSamples.removeAt(0)
+                        }
+                        rowEvent = if (coolStreak >= 3 || flatRestSecs >= 60.0) "Post-Peak Cooling" else "Removed / Resting"
+                    }
+                }
+
+                val estimatedAlpha = predictor.estimateEffectiveDiffusivity(
+                    currentTemps = rawVals,
+                    prevTemps = prevTemps,
+                    dtSeconds = dtSec,
+                    coreIndex = coreIdx,
+                    surfaceIndex = surfIdx,
+                    baseDiffusivity = meatType.diffusivity,
+                    meatType = meatType,
+                    isOrthogonalHeating = isOrtho || inRest
+                )
+                runningAlpha = 0.25 * estimatedAlpha + 0.75 * runningAlpha
+
+                val effSurfForPhi = if (isOrtho) {
+                    max(
+                        surfTempC,
+                        predictor.buildOrthogonalSlabProfile(
+                            coreTempC = coreTempC,
+                            vPerpCPerS = vPerp,
+                            alpha = runningAlpha,
+                            ambientTempC = max(ambTempC, recentCookingAmbC),
+                            maxInternalTempC = maxIntC
+                        ).estimatedSurfaceTempC
+                    )
+                } else {
+                    surfTempC
+                }
+                val subSurfTempC = rawVals.getOrElse((surfIdx - 1).coerceAtLeast(0)) { surfTempC }
+
+                runningPhi = predictor.estimateSurfaceMoisturePhi(
+                    surfaceTempC = effSurfForPhi,
+                    subSurfaceTempC = subSurfTempC,
+                    ambientTempC = ambTempC,
+                    previousPhi = runningPhi,
+                    dtSeconds = dtSec,
+                    isWrapped = isWrapped
+                )
+
+                if (coreTempC in 10.0..54.44) runningComeUpMin += dtSec / 60.0
+                val slowComeUpPenalty = runningComeUpMin > 120.0
+                runningLiveLog10 = (runningLiveLog10 +
+                    ThermalDoseIntegrator.salmonellaLog10RatePerSecond(coreTempC, meatType, slowComeUpPenalty) * dtSec).coerceAtMost(15.0)
+
+                val kColl = ThermalDoseIntegrator.collagenHydrolysisRatePerSecond(0.6 * coreTempC + 0.4 * effSurfForPhi)
+                if (kColl > 0.0) runningIntactCollagen *= exp(-kColl * dtSec)
+                val rowCollagenPct = ((1.0 - runningIntactCollagen) * 100.0).coerceIn(0.0, 100.0)
+
+                val rowTargetC = if (dataPoint.predictionSetPointTemperature > 0.0) {
+                    dataPoint.predictionSetPointTemperature
+                } else {
+                    effectiveTargetC
+                }
+
+                val rowMode: String
+                val restingResult: CarryoverPredictionResult = when {
+                    coreTempC < 25.0 && surfTempC <= restingEnv.ambientTempC + 2.0 && dCoreEma < 0.005 -> {
+                        rowMode = "COLD"
+                        CarryoverPredictionResult(coreTempC, 0.0, rowTargetC, doubleArrayOf(coreTempC), 2.0)
+                    }
+                    inRest && (coolStreak >= 3 || flatRestSecs >= 60.0) -> {
+                        rowMode = "POST_PEAK"
+                        CarryoverPredictionResult(coreTempC, 0.0, rowTargetC, doubleArrayOf(coreTempC), 2.0)
+                    }
+                    inRest -> {
+                        rowMode = "REST_LIVE"
+                        val slab = predictor.buildOrthogonalSlabProfile(
+                            coreTempC = coreTempC,
+                            vPerpCPerS = max(vPerp, dCoreEma * 0.85),
+                            alpha = runningAlpha,
+                            ambientTempC = max(ambTempC, recentCookingAmbC),
+                            maxInternalTempC = maxIntC,
+                            fixedHalfThicknessMeters = lAtPull
+                        )
+                        val cnRes = predictor.predictRestingTrajectory(
+                            profile = slab.profileC,
+                            radiusMeters = lAtPull,
+                            alpha = runningAlpha,
+                            meatType = meatType,
+                            restingEnvironment = restingEnv,
+                            surfaceMoisturePhi = runningPhi,
+                            targetTempC = rowTargetC,
+                            geometryShapeFactor = 0
+                        )
+                        val tRestSec = ((timestamp - restStartMs) / 1000.0).coerceAtLeast(0.0)
+                        val tauPrior = max(25.0, 0.72 * lAtPull * lAtPull / (PI * PI * max(8.0e-8, runningAlpha)))
+                        val minRestForFit = max(35.0, 0.25 * tauPrior)
+                        if (restSamples.size >= 8 && tRestSec >= minRestForFit && dCoreEma < 0.80 * dCorePull && dCoreEma > 0.001) {
+                            val tauFit = (fitTauSeconds(restSamples) ?: tauPrior).coerceIn(0.5 * tauPrior, 1.5 * tauPrior)
+                            val expPk = coreTempC + dCoreEma * tauFit
+                            val expTpk = max(6.0, tauFit * ln(max(1.05, dCoreEma / 0.0015)))
+                            val pk = 0.75 * expPk + 0.25 * cnRes.peakCoreTempC
+                            val tpk = 0.75 * expTpk + 0.25 * cnRes.timeToPeakSeconds
+                            CarryoverPredictionResult(pk, tpk, rowTargetC - (pk - coreTempC).coerceAtLeast(0.0), cnRes.restingCoreTrajectoryC, cnRes.dtStepSeconds)
+                        } else {
+                            cnRes
+                        }
+                    }
+                    isOrtho -> {
+                        rowMode = "ORTHO_SLAB"
+                        val slab = predictor.buildOrthogonalSlabProfile(
+                            coreTempC = coreTempC,
+                            vPerpCPerS = vPerp,
+                            alpha = runningAlpha,
+                            ambientTempC = max(ambTempC, recentCookingAmbC),
+                            maxInternalTempC = maxIntC
+                        )
+                        predictor.predictRestingTrajectory(
+                            profile = slab.profileC,
+                            radiusMeters = slab.halfThicknessMeters,
+                            alpha = runningAlpha,
+                            meatType = meatType,
+                            restingEnvironment = restingEnv,
+                            surfaceMoisturePhi = runningPhi,
+                            targetTempC = rowTargetC,
+                            geometryShapeFactor = 0
+                        )
+                    }
+                    else -> {
+                        rowMode = "AXIAL_1D"
+                        val (activeProfile, radialMeters) = selectBestAxialProfile(rawVals, coreIdx, surfIdx, coreTempC)
+                        predictor.predictRestingTrajectory(
+                            profile = activeProfile,
+                            radiusMeters = radialMeters,
+                            alpha = runningAlpha,
+                            meatType = meatType,
+                            restingEnvironment = restingEnv,
+                            surfaceMoisturePhi = runningPhi,
+                            targetTempC = rowTargetC,
+                            geometryShapeFactor = 1
+                        )
+                    }
+                }
+
+                prevTemps = DoubleArray(8) { idx -> rawVals.getOrElse(idx) { 0.0 } }
+                prevTimestampMs = timestamp
+                prevCoreC = coreTempC
+                prevAmbC = ambTempC
+
+                val peakCoreC = restingResult.peakCoreTempC
+                val carryoverRiseC = (peakCoreC - coreTempC).coerceAtLeast(0.0)
+                val suggestedPullC = restingResult.pullTempC
+                val timeToPeakMin = restingResult.timeToPeakSeconds / 60.0
+                val restLog10Add = ThermalDoseIntegrator.integrateTrajectorySalmonellaLog10(
+                    restingResult.restingCoreTrajectoryC, restingResult.dtStepSeconds, meatType, slowComeUpPenalty
+                )
+                val projectedRestLog10 = (runningLiveLog10 + restLog10Add).coerceAtMost(15.0)
+
+                sb.appendLine(
+                    String.format(
+                        Locale.US,
+                        "%.3f,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%s,%s,%s,%s,%s,%s,%d,%s,%b,%.4e,%.2f,%.2f,%.2f,%s,%.2f,%.3f,%.2f,%.2f,%.2f,%s,%s",
+                        elapsed,
+                        dataPoint.sessionId.toString(),
+                        dataPoint.sequenceNumber.toString(),
+                        rawVals[0], rawVals[1], rawVals[2], rawVals[3],
+                        rawVals[4], rawVals[5], rawVals[6], rawVals[7],
+                        coreTempC, surfTempC, ambTempC,
+                        dataPoint.estimatedCoreTemperature,
+                        dataPoint.predictionSetPointTemperature,
+                        dataPoint.virtualCoreSensor.toString(),
+                        dataPoint.virtualSurfaceSensor.toString(),
+                        dataPoint.virtualAmbientSensor.toString(),
+                        dataPoint.predictionState.toString(),
+                        dataPoint.predictionMode.toString(),
+                        dataPoint.predictionType.toString(),
+                        dataPoint.predictionValueSeconds.toInt(),
+                        meatType.name, isWrapped, runningAlpha,
+                        peakCoreC, carryoverRiseC, suggestedPullC,
+                        restingEnv.name, timeToPeakMin, runningPhi,
+                        runningLiveLog10, projectedRestLog10, rowCollagenPct,
+                        rowEvent, rowMode
+                    )
+                )
+            }
+        } else {
+            val temps = probeState.temperaturesCelsius.toList()
+            val coreTempC = probeState.rawCoreTemperatureC.value
+            val peakCoreC = probeState.rawPredictedRestingPeakC.value.takeIf { it > 0.0 } ?: coreTempC
+            val carryoverRiseC = (peakCoreC - coreTempC).coerceAtLeast(0.0)
+            val suggestedPullC = effectiveTargetC - carryoverRiseC
+
+            sb.appendLine(
+                String.format(
+                    Locale.US,
+                    "%.3f,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%s,%s,%s,%s,%s,%s,%d,%s,%b,%.4e,%.2f,%.2f,%.2f,%s,%.2f,%.3f,%.2f,%.2f,%.2f,%s,%s",
+                    0.0f,
+                    probe?.sessionInfo?.sessionID?.toString() ?: "LIVE",
+                    probe?.maxSequenceNumber?.toString() ?: "0",
+                    temps.getOrElse(0) { 0.0 }, temps.getOrElse(1) { 0.0 }, temps.getOrElse(2) { 0.0 }, temps.getOrElse(3) { 0.0 },
+                    temps.getOrElse(4) { 0.0 }, temps.getOrElse(5) { 0.0 }, temps.getOrElse(6) { 0.0 }, temps.getOrElse(7) { 0.0 },
+                    coreTempC,
+                    probeState.rawSurfaceTemperatureC.value,
+                    probeState.rawAmbientTemperatureC.value,
+                    probe?.estimatedCoreCelsius ?: coreTempC,
+                    effectiveTargetC,
+                    probeState.virtualCoreSensor.value.ifEmpty { "T1" },
+                    probeState.virtualSurfaceSensor.value.ifEmpty { "T4" },
+                    probeState.virtualAmbientSensor.value.ifEmpty { "T8" },
+                    probeState.predictionState.value.ifEmpty { "NONE" },
+                    probeState.predictionMode.value.ifEmpty { "NONE" },
+                    probeState.predictionType.value.ifEmpty { "NONE" },
+                    probe?.predictionSeconds?.toInt() ?: 0,
+                    meatType.name, isWrapped, currentAlpha,
+                    peakCoreC, carryoverRiseC, suggestedPullC,
+                    restingEnv.name, probeState.rawTimeToPeakMinutes.value, probeState.surfaceMoisturePhiState.value,
+                    probeState.livePasteurizationLog10.value, probeState.projectedRestPasteurizationLog10.value,
+                    probeState.collagenConversionPct.value,
+                    probeState.lastFlipOrLidEvent.value, probeState.solverModeLabel.value
+                )
+            )
+        }
+
+        val fileDateTimeFormatter = java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
+        val recommendedFileName = CsvExportNaming.buildRecommendedFileName(
+            serialNumber = serial,
+            versionName = BuildConfig.VERSION_NAME,
+            formattedTimestamp = now.format(fileDateTimeFormatter)
+        )
+
+        return recommendedFileName to sb.toString()
+    }
+
+    fun setRemovalPrediction(removalTemperatureC: Double) {
+        probeState.applyUserTargetTemperatureC(removalTemperatureC)
+        when (probeState.connectionState.value) {
+            ProbeState.ConnectionState.CONNECTED -> {
+                deviceManager.setRemovalPrediction(serialNumber, removalTemperatureC) {
+                    if (!it) Log.e(LOG_TAG, "Failed to set removal prediction to $removalTemperatureC ($serialNumber)")
+                }
+            }
+            ProbeState.ConnectionState.ADVERTISING_CONNECTABLE -> {
+                pendingTargetTemperatureC = removalTemperatureC
+                deviceManager.connect(serialNumber)
+            }
+            else -> {
+                pendingTargetTemperatureC = removalTemperatureC
+                deviceManager.setRemovalPrediction(serialNumber, removalTemperatureC) {
+                    if (!it) Log.d(LOG_TAG, "Target $removalTemperatureC saved locally ($serialNumber)")
+                }
+            }
+        }
+    }
+
+    fun cancelPrediction() {
+        pendingTargetTemperatureC = null
+        probeState.clearUserTargetTemperature()
+        deviceManager.cancelPrediction(serialNumber) {
+            if (!it) Log.e(LOG_TAG, "Failed to cancel prediction ($serialNumber)")
+        }
+    }
+
+    private fun updateProbeState(probe: Probe?) {
+        val recordCount = deviceManager.recordsDownloaded(serialNumber)
+        (probe ?: deviceManager.probe(serialNumber))?.let {
+            probeState.updateProbeState(it, recordCount)
+        }
+    }
+}
+
+================================================================================
+FILE: app/src/main/java/inc/combustion/example/details/PullAlarmManager.kt
+================================================================================
+package inc.combustion.example.details
+
+import android.content.Context
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+object PullAlarmManager {
+    private var lastChimeTimestampMs: Long = 0L
+
+    fun triggerPullChime(context: Context, scope: CoroutineScope, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastChimeTimestampMs < 20_000L) return
+        lastChimeTimestampMs = now
+
+        // Haptic double-pulse
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val mgr = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                mgr?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (vibrator?.hasVibrator() == true) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator.vibrate(
+                        VibrationEffect.createWaveform(longArrayOf(0, 250, 120, 350), -1)
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(500)
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        // 3-note audible chime on STREAM_ALARM
+        scope.launch(Dispatchers.Default) {
+            var toneGen: ToneGenerator? = null
+            try {
+                toneGen = ToneGenerator(AudioManager.STREAM_ALARM, 95)
+                repeat(3) { idx ->
+                    toneGen.startTone(ToneGenerator.TONE_PROP_BEEP2, 220)
+                    if (idx < 2) delay(300L)
+                }
+                delay(280L)
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    toneGen?.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    fun resetCooldown() {
+        lastChimeTimestampMs = 0L
+    }
+}
+
+================================================================================
+FILE: app/src/main/java/inc/combustion/example/devices/DevicesScreen.kt
+================================================================================
+/*
+ * Project: Combustion Inc. Android Example
+ * File: DevicesScreen.kt
+ * Author: https://github.com/miwright2
+ *
+ * MIT License
+ *
+ * Copyright (c) 2022. Combustion Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+package inc.combustion.example.devices
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.SnapshotStateMap
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.viewmodel.compose.viewModel
+import inc.combustion.example.AppState
+import inc.combustion.example.components.*
+import inc.combustion.framework.service.*
+
+/**
+ * Data object for DeviceScreen state.
+ *
+ * @property probes Observable map of serial number -> ProbeState.
+ * @property onUnitsClick Lambda for handling click on units card button.
+ * @property onBluetoothClick Lambda for handling click on Bluetooth card button.
+ *
+ * @see ProbeState
+ * @see DevicesScreen
+ */
+data class DevicesScreenState(
+    val probes: SnapshotStateMap<String, ProbeState>,
+    val onUnitsClick: () -> Unit,
+    val onBluetoothClick: (ProbeState) -> Unit,
+    val onSetProbeColorClick: (String, ProbeColor) -> Unit,
+    val onSetProbeIDClick: (String, ProbeID) -> Unit,
+    val onCardClick: (String) -> Unit
+)
+
+@Composable
+fun DevicesScreen(
+    appState: AppState
+) {
+    val unitsConversion: (Double) -> Double = { celsius ->
+        appState.toPreferredTemperatureUnits(celsius)
+    }
+
+    val viewModel : DevicesViewModel = viewModel(
+        factory = DevicesViewModel.Factory(DeviceManager.instance, unitsConversion)
+    )
+
+    val screenState = DevicesScreenState(
+        probes = remember { viewModel.probes },
+        onUnitsClick = {
+            appState.cycleUnits()
+        },
+        onBluetoothClick = { device ->
+            viewModel.toggleConnection(device)
+        },
+        onSetProbeColorClick = { serialNumber, color ->
+            viewModel.setProbeColor(serialNumber, color)
+        },
+        onSetProbeIDClick = { serialNumber, id ->
+            viewModel.setProbeID(serialNumber, id)
+        },
+        onCardClick = { serialNumber ->
+            appState.navigateToDetails(serialNumber)
+        }
+    )
+
+    DevicesContent(
+        appState,
+        screenState
+    )
+}
+
+@Composable
+fun DevicesContent(
+    appState: AppState,
+    screenState: DevicesScreenState
+) {
+    AppScaffold(
+        title = "Combustion Inc.",
+        navigationIcon = { CombustionIconButton() },
+        actionIcons = {
+            SettingsIconButton(onClick = { appState.navigateToSettings() })
+        },
+        appState = appState
+    ) {
+        val list = screenState.probes.values.toMutableStateList()
+
+        if (list.size == 0) {
+            AppProgressIndicator(reason = appState.noDevicesReasonString)
+        }
+        else {
+            LazyColumn(
+                modifier = Modifier.fillMaxHeight(),
+            ) {
+                items(list) { item ->
+                    DeviceSummaryCard(
+                        appState = appState,
+                        probeState = item,
+                        onCardClick = { screenState.onCardClick(item.serialNumber) },
+                        onConnectionClick = { screenState.onBluetoothClick(item) },
+                        onUnitsClick = { screenState.onUnitsClick() }
+                    )
+                }
+            }
+        }
+    }
+}
+
+================================================================================
+FILE: app/src/main/java/inc/combustion/example/devices/DevicesViewModel.kt
+================================================================================
+/*
+ * Project: Combustion Inc. Android Example
+ * File: DevicesViewModel.kt
+ * Author: https://github.com/miwright2
+ *
+ * MIT License
+ *
+ * Copyright (c) 2022. Combustion Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+package inc.combustion.example.devices
+
+import android.util.Log
+import androidx.compose.runtime.*
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import inc.combustion.example.LOG_TAG
+import inc.combustion.framework.service.*
+import inc.combustion.example.R
+import inc.combustion.example.components.ProbeState
+import kotlinx.coroutines.launch
+import kotlin.IllegalArgumentException
+import kotlinx.coroutines.flow.*
+
+/**
+ * ViewModel for DevicesScreen.
+ *
+ * @property deviceManager
+ *
+ * @see DevicesScreen
+ */
+class DevicesViewModel(
+    private val deviceManager : DeviceManager,
+    private val temperatureUnitsConversion: (Double) -> Double
+) : ViewModel() {
+
+    data class SnackBarMessage(
+        var id : String,
+        var resource : Int
+    )
+
+    var probes = mutableStateMapOf<String, ProbeState>()
+        private set
+
+    var isSnackBarShowing: MutableState<Boolean> = mutableStateOf(false)
+        private set
+
+    var snackBarMessage: MutableState<SnackBarMessage> = mutableStateOf(SnackBarMessage("", 0))
+        private set
+
+    init {
+        // If the DeviceManager is already initialized and bound to the Combustion Android Service,
+        // then the lambda registered here is immediately called.  Otherwise, this callback is
+        // executed asynchronously when once bounds to the service.
+        deviceManager.registerOnBoundInitialization {
+            viewModelScope.launch {
+
+                // Collect on the discoveredProbesFlow and handle DeviceDiscoveredEvents that
+                // are produces by the service.
+                deviceManager.discoveredProbesFlow.collect { event ->
+                    when(event) {
+                        // When a device is discovered process it.
+                        is ProbeDiscoveredEvent.ProbeDiscovered -> {
+                            onDiscoveredDevice(event.serialNumber)
+                        }
+                        // When the Service notifies that devices have been cleared, we clear
+                        // the UI state.
+                        is ProbeDiscoveredEvent.DevicesCleared -> {
+                            probes.clear()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Factory pattern for creating a view model that takes constructor parameters.  We dependency
+     * inject the singleton instance of DeviceManager from the top-level DeviceScreen composable,
+     * when getting a reference to this ViewModel.
+     *
+     * @property deviceManager Reference to DeviceManager.
+     */
+    class Factory(
+        private val deviceManager: DeviceManager,
+        private val temperatureUnitsConversion: (Double) -> Double
+    ) : ViewModelProvider.Factory {
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            if (modelClass.isAssignableFrom(DevicesViewModel::class.java)) {
+                @Suppress("UNCHECKED_CAST")
+                return DevicesViewModel(deviceManager, temperatureUnitsConversion) as T
+            }
+            throw IllegalArgumentException("Unknown ViewModel class")
+        }
+    }
+
+    /**
+     * ViewModel processing of Bluetooth Button click from the Card composable on the DevicesScreen
+     *
+     * @param probe UI state for the probe
+     *
+     * @see ProbeState
+     */
+    fun toggleConnection(probe: ProbeState) {
+        when(probe.connectionState.value) {
+            // If the device is ADVERTISING_CONNECTABLE, then we can connect to it.  So initiate
+            // the connection.
+            ProbeState.ConnectionState.ADVERTISING_CONNECTABLE -> {
+                deviceManager.connect(probe.serialNumber)
+            }
+            // If the device is CONNECTED, then we can disconnect from it.  So start the
+            // disconnection.
+            ProbeState.ConnectionState.CONNECTED -> {
+                deviceManager.disconnect(probe.serialNumber)
+            }
+            // Otherwise, we cannot change the Connect State of the device.
+            else -> {
+                Log.d(LOG_TAG,
+                    "No toggle action ${probe.serialNumber} is ${probe.connectionState.value}")
+            }
+        }
+    }
+
+    /**
+     * ViewModel processing a color choice for a probe
+     *
+     * @param serial serial number of probe to update
+     * @param color new color value for probe
+     *
+     * @see ProbeState
+     * @see ProbeColor
+     */
+    fun setProbeColor(serial: String, color: ProbeColor) {
+        deviceManager.setProbeColor(serial, color) {
+            if(!it) {
+                showSnackBarMessage(serial, R.string.set_color_fail)
+            }
+        }
+    }
+
+    /**
+     * ViewModel processing a id choice for a probe
+     *
+     * @param serial serial number of probe to update
+     * @param id new id value for probe
+     *
+     * @see ProbeState
+     * @see ProbeID
+     */
+    fun setProbeID(serial: String, id: ProbeID) {
+        deviceManager.setProbeID(serial, id) {
+            if(!it) {
+                showSnackBarMessage(serial, R.string.set_id_fail)
+            }
+        }
+    }
+
+    /**
+     * ViewModel handler for when a probe is discovered.
+     *
+     * @param serialNumber Serial number of the device.
+     */
+    private fun onDiscoveredDevice(serialNumber: String) {
+
+        Log.d(LOG_TAG, "Found: $serialNumber")
+
+        // If we aren't already keeping track of the discovered probe, then add to our list.
+        if(!probes.containsKey(serialNumber)) {
+
+            // Create UI State data object for the probe and add it to our Observable list.
+            probes[serialNumber] = ProbeState(serialNumber, temperatureUnitsConversion)
+
+            // Create a coroutine in the ViewModel's scope to collect probe state changes
+            // from the service.
+            viewModelScope.launch {
+
+                // Start collecting on the flow for the probe.
+                deviceManager.probeFlow(serialNumber)?.collect { probe ->
+
+                    // Sanity check that we are keeping track of this probe.
+                    probes[probe.serialNumber]?.let {
+
+                        // Convert the state reported from the service to a form that is needed
+                        // for this ViewModel/Composable screen.  The Composable will update
+                        // automatically since it observing this ProbeState state object.
+                        it.updateProbeState(probe, deviceManager.recordsDownloaded(probe.serialNumber))
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Create Snackbar message with given ID and String
+     *
+     * @param id to print next to message
+     * @param resource message to print in snack bar
+     */
+    private fun showSnackBarMessage(id: String, resource: Int) {
+        snackBarMessage.value = SnackBarMessage(id, resource)
+        isSnackBarShowing.value = true
+    }
+}

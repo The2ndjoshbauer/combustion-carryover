@@ -8,7 +8,8 @@ import inc.combustion.example.CarryoverPredictionResult
 import inc.combustion.example.CarryoverPredictor
 import inc.combustion.example.MeatType
 import inc.combustion.example.RestingEnvironment
-import inc.combustion.example.prediction.FopdtCarryoverEngine
+import inc.combustion.example.prediction.ApogeeEngine
+import inc.combustion.example.prediction.DemoCsvRow
 import inc.combustion.framework.service.*
 import java.util.Locale
 import kotlin.math.PI
@@ -113,7 +114,10 @@ data class ProbeState(
     val slowComeUpPenaltyActive: MutableState<Boolean> = mutableStateOf(false),
     val collagenConversionPct: MutableState<Double> = mutableStateOf(0.0),
     val lastFlipOrLidEvent: MutableState<String> = mutableStateOf("Steady Heat"),
-    val solverModeLabel: MutableState<String> = mutableStateOf("FOPDT IDLE"),
+    val solverModeLabel: MutableState<String> = mutableStateOf("APOGEE IDLE"),
+    val apogeePhaseState: MutableState<ApogeeEngine.CookPhase> = mutableStateOf(ApogeeEngine.CookPhase.IDLE),
+    val apogeeCoreRateCPerMinState: MutableState<Double> = mutableStateOf(0.0),
+    val apogeeThetaMinState: MutableState<Double> = mutableStateOf(0.0),
     val isOrthogonalHeatingState: MutableState<Boolean> = mutableStateOf(false),
     val isRestingModeState: MutableState<Boolean> = mutableStateOf(false),
     val estimatedHalfThicknessMetersState: MutableState<Double> = mutableStateOf(0.015),
@@ -163,15 +167,15 @@ data class ProbeState(
     val glidePathHistory: SnapshotStateList<GlidePathSample> = mutableStateListOf()
     val historyVersion: MutableState<Int> = mutableStateOf(0)
 
-    // Primary v2.4.0 3-layer causal FOPDT + MAP carryover engine (fed on 5-second cadence)
-    val fopdtEngine = FopdtCarryoverEngine(
-        initialPreset = FopdtCarryoverEngine.RestingPreset.CERAMIC_PLATE
+    // Primary v2.5.0 Apogee 3-layer causal carryover engine (5-second cadence)
+    val apogeeEngine = ApogeeEngine(
+        initialPreset = ApogeeEngine.RestingPreset.CERAMIC_PLATE
     )
-    private var fopdtStartTimestampMs: Long = 0L
-    private var lastFopdtSampleTimestampMs: Long = 0L
-    private var latestFopdtPrediction: FopdtCarryoverEngine.CarryoverPrediction? = null
+    private var apogeeStartTimestampMs: Long = 0L
+    private var lastApogeeSampleTimestampMs: Long = 0L
+    private var latestApogeePrediction: ApogeeEngine.CarryoverPrediction? = null
 
-    // Legacy Crank-Nicolson predictor retained for diffusivity/moisture metrics and early warm-up fallback
+    // Legacy Crank-Nicolson predictor retained for auxiliary diffusivity/moisture metrics and early warm-up fallback
     private val predictor = CarryoverPredictor()
     private var activeSetPointC: Double? = null
     private var userTargetTemperatureC: Double? = null
@@ -211,14 +215,14 @@ data class ProbeState(
 
     companion object {
         private const val PROBE_THERMAL_LAG_TAU_SECONDS = 4.5
-        // Downsample 1Hz BLE updates to the validated 5-second FOPDT cadence
-        private const val FOPDT_SAMPLE_INTERVAL_MS = 4800L
+        private const val APOGEE_SAMPLE_INTERVAL_MS = 4800L
+        private const val MAX_GLIDE_PATH_POINTS = 700
     }
 
     fun selectRestingEnvironment(environment: RestingEnvironment) {
         selectedRestingEnvironment.value = environment
         isWrapped.value = environment.isInsulated
-        fopdtEngine.restingPreset = FopdtCarryoverEngine.RestingPreset.fromNameOrDefault(
+        apogeeEngine.restingPreset = ApogeeEngine.RestingPreset.fromNameOrDefault(
             rawName = environment.name,
             isWrapped = environment.isInsulated
         )
@@ -248,11 +252,205 @@ data class ProbeState(
         recalculateCarryover()
     }
 
-    fun resetFopdtSession() {
-        fopdtEngine.reset()
-        fopdtStartTimestampMs = 0L
-        lastFopdtSampleTimestampMs = 0L
-        latestFopdtPrediction = null
+    /**
+     * Resets all dynamic session state cleanly for a Demo Replay Cook seek or restart.
+     */
+    fun resetForSimulation(
+        meatType: MeatType,
+        restingEnvironment: RestingEnvironment,
+        targetTempC: Double
+    ) {
+        apogeeEngine.reset()
+        apogeeStartTimestampMs = 0L
+        lastApogeeSampleTimestampMs = 0L
+        latestApogeePrediction = null
+        apogeePhaseState.value = ApogeeEngine.CookPhase.IDLE
+        apogeeCoreRateCPerMinState.value = 0.0
+        apogeeThetaMinState.value = 0.0
+
+        selectedMeatType.value = meatType
+        selectedRestingEnvironment.value = restingEnvironment
+        isWrapped.value = restingEnvironment.isInsulated
+        apogeeEngine.restingPreset = ApogeeEngine.RestingPreset.fromNameOrDefault(
+            rawName = restingEnvironment.name,
+            isWrapped = restingEnvironment.isInsulated
+        )
+        effectiveDiffusivityState.value = meatType.diffusivity
+        surfaceMoisturePhiState.value = 0.85
+        livePasteurizationLog10.value = 0.0
+        projectedRestPasteurizationLog10.value = 0.0
+        comeUpDurationMinutes.value = 0.0
+        slowComeUpPenaltyActive.value = false
+        collagenConversionPct.value = 0.0
+        intactCollagenFraction = 1.0
+        isRestingModeState.value = false
+        isOrthogonalHeatingState.value = false
+        solverModeLabel.value = "APOGEE IDLE"
+        lastFlipOrLidEvent.value = "Steady Heat"
+
+        filterInitialized = false
+        previousRawMeasTempsC = null
+        previousFilteredTempsC = null
+        previousRawCoreC = null
+        previousRawAmbC = null
+        previousRawSurfC = null
+        lastUpdateTimestampMs = 0L
+        lastHistorySampleTimestampMs = 0L
+        coreSlopeWindow.clear()
+        restDecaySamples.clear()
+        glidePathHistory.clear()
+
+        connectionState.value = ConnectionState.CONNECTED
+        connectionDescription.value = "SIMULATED REPLAY"
+        batteryStatus.value = "Demo"
+        samplePeriod.value = "5000 ms"
+        macAddress.value = "DEMO:APOGEE:V2.5"
+        firmwareVersion.value = "v2.5.0-apogee"
+        hardwareRevision.value = "Simulated CPT"
+        uploadStatus.value = "Replay"
+        predictionIsStale.value = false
+
+        applyUserTargetTemperatureC(targetTempC)
+    }
+
+    /**
+     * Feeds a single real recorded CSV row into ApogeeEngine + ProbeState using the CSV's exact
+     * simulated timestamp so 10x / 30x / 60x fast-forward and scrubbing match real-time physics.
+     */
+    fun updateFromSimulatedSample(
+        row: DemoCsvRow,
+        originMs: Long,
+        currentRowIndex: Int,
+        totalRows: Int,
+        isCatchUp: Boolean = false
+    ) {
+        val simNowMs = originMs + (row.timestampSec * 1000.0).toLong()
+        val dtSec = if (lastUpdateTimestampMs > 0L) {
+            ((simNowMs - lastUpdateTimestampMs) / 1000.0).coerceIn(0.5, 30.0)
+        } else {
+            5.0
+        }
+
+        lastCoreIndex = row.coreIndex.coerceIn(0, 6)
+        lastSurfaceIndex = row.surfaceIndex.coerceIn(lastCoreIndex + 1, 7)
+
+        apogeeEngine.restingPreset = ApogeeEngine.RestingPreset.fromNameOrDefault(
+            rawName = selectedRestingEnvironment.value.name,
+            isWrapped = isWrapped.value
+        )
+        val pred = apogeeEngine.addSample(
+            ApogeeEngine.TelemetrySample(
+                timestampSec = row.timestampSec,
+                coreTempC = row.coreTempC,
+                surfaceTempC = row.surfaceTempC,
+                ambientTempC = row.ambientTempC,
+                t7TempC = row.temperaturesC.getOrElse(6) { row.surfaceTempC }
+            )
+        )
+        latestApogeePrediction = pred
+
+        // Integrate live USDA FSIS pasteurization & Arrhenius collagen using exact simulated dtSec
+        val meat = selectedMeatType.value
+        if (row.coreTempC in 10.0..54.44) {
+            comeUpDurationMinutes.value = comeUpDurationMinutes.value + (dtSec / 60.0)
+            if (comeUpDurationMinutes.value > 120.0) slowComeUpPenaltyActive.value = true
+        }
+        val log10Step = ThermalDoseIntegrator.salmonellaLog10RatePerSecond(
+            tempC = row.coreTempC,
+            meatType = meat,
+            slowComeUpAdapted = slowComeUpPenaltyActive.value
+        ) * dtSec
+        livePasteurizationLog10.value = (livePasteurizationLog10.value + log10Step).coerceAtMost(15.0)
+
+        val kColl = ThermalDoseIntegrator.collagenHydrolysisRatePerSecond(0.6 * row.coreTempC + 0.4 * row.surfaceTempC)
+        if (kColl > 0.0) {
+            intactCollagenFraction *= exp(-kColl * dtSec)
+            collagenConversionPct.value = ((1.0 - intactCollagenFraction) * 100.0).coerceIn(0.0, 100.0)
+        }
+
+        lastUpdateTimestampMs = simNowMs
+
+        // Append GlidePath chart sample every 15s of simulated cook time (shows full 100+ min roast cleanly)
+        if (row.coreTempC > 0.0 && (simNowMs - lastHistorySampleTimestampMs >= 14_500L || glidePathHistory.isEmpty() || !isCatchUp)) {
+            if (simNowMs - lastHistorySampleTimestampMs >= 14_500L || glidePathHistory.isEmpty()) {
+                lastHistorySampleTimestampMs = simNowMs
+                if (glidePathHistory.size >= MAX_GLIDE_PATH_POINTS) {
+                    glidePathHistory.removeAt(0)
+                }
+                val targetC = getEffectiveTargetTempC()
+                val peakC = max(row.coreTempC, pred.predictedPeakCoreC)
+                val pullC = targetC - (peakC - row.coreTempC).coerceAtLeast(0.0)
+                glidePathHistory.add(
+                    GlidePathSample(
+                        timestampMs = simNowMs,
+                        temperaturesC = row.temperaturesC.copyOf(),
+                        coreIndex = lastCoreIndex,
+                        surfaceIndex = lastSurfaceIndex,
+                        coreTempC = row.coreTempC,
+                        surfaceTempC = row.surfaceTempC,
+                        effectiveAlpha = effectiveDiffusivityState.value,
+                        predictedPeakCoreC = peakC,
+                        suggestedPullTempC = pullC
+                    )
+                )
+            }
+        }
+
+        if (isCatchUp) return
+
+        // Update UI Compose states on the visible frame
+        for (i in 0..7) {
+            temperaturesCelsius[i] = row.temperaturesC.getOrElse(i) { 0.0 }
+        }
+        T1.value = f(temperaturesCelsius[0]); T2.value = f(temperaturesCelsius[1])
+        T3.value = f(temperaturesCelsius[2]); T4.value = f(temperaturesCelsius[3])
+        T5.value = f(temperaturesCelsius[4]); T6.value = f(temperaturesCelsius[5])
+        T7.value = f(temperaturesCelsius[6]); T8.value = f(temperaturesCelsius[7])
+
+        coreIndexState.value = lastCoreIndex
+        surfaceIndexState.value = lastSurfaceIndex
+        rawCoreTemperatureC.value = row.coreTempC
+        rawSurfaceTemperatureC.value = row.surfaceTempC
+        rawAmbientTemperatureC.value = row.ambientTempC
+        coreTemperature.value = f(row.coreTempC)
+        surfaceTemperature.value = f(row.surfaceTempC)
+        ambientTemperature.value = f(row.ambientTempC)
+        instantRead.value = f(row.temperaturesC[0])
+        estimateCore.value = f(row.coreTempC)
+
+        virtualCoreSensor.value = row.coreSensorName
+        virtualSurfaceSensor.value = row.surfaceSensorName
+        virtualAmbientSensor.value = row.ambientSensorName
+        predictionState.value = row.predictionState.ifEmpty { pred.phase.name }
+        recordsDownloaded.value = currentRowIndex + 1
+        recordRange.value = "${currentRowIndex + 1} / $totalRows"
+
+        apogeePhaseState.value = pred.phase
+        apogeeCoreRateCPerMinState.value = pred.coreRateCPerMin
+        apogeeThetaMinState.value = pred.thetaDeadMin
+        dCoreEmaCPerS = pred.coreRateCPerMin / 60.0
+        coreHeatingRateCPerSState.value = dCoreEmaCPerS
+
+        when (pred.phase) {
+            ApogeeEngine.CookPhase.RESTING -> {
+                isRestingModeState.value = true
+                lastFlipOrLidEvent.value = "Removed / Resting"
+            }
+            ApogeeEngine.CookPhase.PEAKED -> {
+                isRestingModeState.value = true
+                lastFlipOrLidEvent.value = "Post-Peak Cooling"
+            }
+            ApogeeEngine.CookPhase.COOKING -> {
+                isRestingModeState.value = false
+                lastFlipOrLidEvent.value = if (pred.isInheritedReverseSear) "Reverse-Sear S2" else "Steady Heat"
+            }
+            ApogeeEngine.CookPhase.IDLE -> {
+                isRestingModeState.value = false
+                lastFlipOrLidEvent.value = "Idle / Tempering"
+            }
+        }
+
+        hasValidTemps = true
         recalculateCarryover()
     }
 
@@ -289,8 +487,8 @@ data class ProbeState(
 
     /**
      * Synthesizes a 2-second-resolution resting core trajectory along the canonical
-     * FOPDT carryover wave so USDA FSIS Salmonella Log10 pasteurization projections
-     * stay synchronized with the FOPDT peak and time-to-peak estimates.
+     * Apogee carryover wave so USDA FSIS Salmonella Log10 pasteurization projections
+     * stay synchronized with Apogee's peak and time-to-peak estimates.
      */
     private fun buildSyntheticRestTrajectory(
         currentCoreC: Double,
@@ -328,7 +526,7 @@ data class ProbeState(
         isUploading.value = (state.uploadState is ProbeUploadState.ProbeUploadInProgress)
         predictionIsStale.value = state.statusNotificationsStale
 
-        samplePeriod.value = if (state.sessionInfo != null) String.format("%d ms", state.sessionInfo?.let { it.samplePeriod.toLong() }) else ""
+        samplePeriod.value = if (state.sessionInfo != null) String.format(Locale.US, "%d ms", state.sessionInfo?.let { it.samplePeriod.toLong() }) else ""
         batteryStatus.value = when (state.batteryStatus) { ProbeBatteryStatus.LOW_BATTERY -> "Low"; ProbeBatteryStatus.OK -> "Good" }
 
         lastCoreIndex = state.virtualSensors.virtualCoreSensor.ordinal
@@ -361,19 +559,19 @@ data class ProbeState(
             currentCoreC = coreC
             currentSurfC = surfC
 
-            // Feed raw (unfiltered) virtual temps + T7 to FopdtCarryoverEngine on a 5-second cadence
-            if (coreC > 0.0 && (lastFopdtSampleTimestampMs == 0L || (nowMs - lastFopdtSampleTimestampMs) >= FOPDT_SAMPLE_INTERVAL_MS)) {
-                if (fopdtStartTimestampMs == 0L) {
-                    fopdtStartTimestampMs = nowMs
+            // Feed raw (unfiltered) virtual temps + T7 to ApogeeEngine on a 5-second cadence
+            if (coreC > 0.0 && (lastApogeeSampleTimestampMs == 0L || (nowMs - lastApogeeSampleTimestampMs) >= APOGEE_SAMPLE_INTERVAL_MS)) {
+                if (apogeeStartTimestampMs == 0L) {
+                    apogeeStartTimestampMs = nowMs
                 }
-                lastFopdtSampleTimestampMs = nowMs
-                val elapsedSec = (nowMs - fopdtStartTimestampMs) / 1000.0
-                fopdtEngine.restingPreset = FopdtCarryoverEngine.RestingPreset.fromNameOrDefault(
+                lastApogeeSampleTimestampMs = nowMs
+                val elapsedSec = (nowMs - apogeeStartTimestampMs) / 1000.0
+                apogeeEngine.restingPreset = ApogeeEngine.RestingPreset.fromNameOrDefault(
                     rawName = selectedRestingEnvironment.value.name,
                     isWrapped = isWrapped.value
                 )
-                latestFopdtPrediction = fopdtEngine.addSample(
-                    FopdtCarryoverEngine.TelemetrySample(
+                val pred = apogeeEngine.addSample(
+                    ApogeeEngine.TelemetrySample(
                         timestampSec = elapsedSec,
                         coreTempC = coreC,
                         surfaceTempC = surfC,
@@ -381,6 +579,10 @@ data class ProbeState(
                         t7TempC = rawT7C
                     )
                 )
+                latestApogeePrediction = pred
+                apogeePhaseState.value = pred.phase
+                apogeeCoreRateCPerMinState.value = pred.coreRateCPerMin
+                apogeeThetaMinState.value = pred.thetaDeadMin
             }
 
             val stemBiasC = if (ambC - surfC > 75.0) {
@@ -425,7 +627,6 @@ data class ProbeState(
 
             val maxIntC = maxInternalTempC(coreC)
 
-            // Hysteresis-debounced orthogonal/radial flux detection (auxiliary diagnostic / warm-up fallback)
             val vAxial = predictor.computeAxialConductionRateCPerS(
                 temperatures = temperaturesCelsius,
                 coreIndex = lastCoreIndex,
@@ -444,28 +645,28 @@ data class ProbeState(
             }
             val isOrtho = isOrthogonalHeatingState.value
 
-            // Sync resting mode & event label with FOPDT Layer 1 once active, falling back to legacy detector early on
-            val fopdtPred = latestFopdtPrediction
-            if (fopdtPred != null && fopdtEngine.sampleCount() >= 9) {
-                when (fopdtPred.phase) {
-                    FopdtCarryoverEngine.CookPhase.RESTING -> {
+            // Sync resting mode & event label with Apogee Layer 1 once active, falling back early on
+            val apogeePred = latestApogeePrediction
+            if (apogeePred != null && apogeeEngine.sampleCount() >= 9) {
+                when (apogeePred.phase) {
+                    ApogeeEngine.CookPhase.RESTING -> {
                         isRestingModeState.value = true
                         lastFlipOrLidEvent.value = "Removed / Resting"
                     }
-                    FopdtCarryoverEngine.CookPhase.PEAKED -> {
+                    ApogeeEngine.CookPhase.PEAKED -> {
                         isRestingModeState.value = true
                         lastFlipOrLidEvent.value = "Post-Peak Cooling"
                     }
-                    FopdtCarryoverEngine.CookPhase.COOKING -> {
+                    ApogeeEngine.CookPhase.COOKING -> {
                         isRestingModeState.value = false
                         lastFlipOrLidEvent.value = when {
-                            fopdtPred.isInheritedReverseSear -> "Reverse-Sear S2"
+                            apogeePred.isInheritedReverseSear -> "Reverse-Sear S2"
                             previousSurfaceDerivativeCPerS > 0.02 && dSurfRaw < -0.20 && abs(dAmbRaw) < abs(dSurfRaw) * 1.8 -> "Flip Detected"
                             dAmbRaw < -0.35 -> "Lid Opened"
                             else -> "Steady Heat"
                         }
                     }
-                    FopdtCarryoverEngine.CookPhase.IDLE -> {
+                    ApogeeEngine.CookPhase.IDLE -> {
                         isRestingModeState.value = false
                         if (lastFlipOrLidEvent.value != "Steady Heat") {
                             lastFlipOrLidEvent.value = "Steady Heat"
@@ -473,7 +674,6 @@ data class ProbeState(
                     }
                 }
             } else {
-                // Legacy fallback during the initial 45-second buffer warm-up
                 if (!isRestingModeState.value && coreC > 35.0 && dAmbRaw < -0.15) {
                     negAmbDropStreak++
                     if (negAmbDropStreak >= 2) {
@@ -681,9 +881,9 @@ data class ProbeState(
 
         recalculateCarryover()
 
-        if (currentCoreC > 0.0 && (nowMs - lastHistorySampleTimestampMs >= 900L || glidePathHistory.isEmpty())) {
+        if (currentCoreC > 0.0 && (nowMs - lastHistorySampleTimestampMs >= 9_500L || glidePathHistory.isEmpty())) {
             lastHistorySampleTimestampMs = nowMs
-            if (glidePathHistory.size >= 360) {
+            if (glidePathHistory.size >= MAX_GLIDE_PATH_POINTS) {
                 glidePathHistory.removeAt(0)
             }
             val targetC = getEffectiveTargetTempC()
@@ -825,29 +1025,28 @@ data class ProbeState(
         val alpha = effectiveDiffusivityState.value
         val maxIntC = maxInternalTempC(coreC)
 
-        val fopdtPred = latestFopdtPrediction
+        val apogeePred = latestApogeePrediction
         val result: CarryoverPredictionResult = when {
             coreC < 25.0 && surfC <= env.ambientTempC + 2.0 && dCoreEmaCPerS < 0.005 -> {
                 solverModeLabel.value = "COLD"
                 CarryoverPredictionResult(coreC, 0.0, target, doubleArrayOf(coreC), 2.0)
             }
 
-            // Primary path: FOPDT Layer 2 (Cooking / Reverse-Sear) & Layer 3 (Live MAP Rest / Peaked)
-            fopdtPred != null && fopdtPred.phase != FopdtCarryoverEngine.CookPhase.IDLE -> {
-                when (fopdtPred.phase) {
-                    FopdtCarryoverEngine.CookPhase.COOKING -> {
-                        solverModeLabel.value = if (fopdtPred.isInheritedReverseSear) "FOPDT REV-SEAR" else "FOPDT COOK"
-                        // Instantaneously honor resting preset changes between 5-second BLE ticks
-                        val activeCookMin = if (fopdtEngine.sampleCount() > fopdtEngine.cookStartIdx) {
-                            (fopdtEngine.sampleAt(fopdtEngine.sampleCount() - 1).timestampSec -
-                                fopdtEngine.sampleAt(fopdtEngine.cookStartIdx).timestampSec) / 60.0
+            // Primary path: Apogee Layer 2 (Cooking / Reverse-Sear) & Layer 3 (Live MAP Rest / Peaked)
+            apogeePred != null && apogeePred.phase != ApogeeEngine.CookPhase.IDLE -> {
+                when (apogeePred.phase) {
+                    ApogeeEngine.CookPhase.COOKING -> {
+                        solverModeLabel.value = if (apogeePred.isInheritedReverseSear) "APOGEE REV-SEAR" else "APOGEE COOK"
+                        val activeCookMin = if (apogeeEngine.sampleCount() > apogeeEngine.cookStartIdx) {
+                            (apogeeEngine.sampleAt(apogeeEngine.sampleCount() - 1).timestampSec -
+                                apogeeEngine.sampleAt(apogeeEngine.cookStartIdx).timestampSec) / 60.0
                         } else 0.0
-                        val estTpkMin = if (activeCookMin < 5.0 && !fopdtPred.isInheritedReverseSear) {
-                            3.5 * fopdtEngine.restingPreset.timeToPeakMultiplier
+                        val estTpkMin = if (activeCookMin < 5.0 && !apogeePred.isInheritedReverseSear) {
+                            3.5 * apogeeEngine.restingPreset.timeToPeakMultiplier
                         } else {
-                            max(1.0, FopdtCarryoverEngine.C_TPK * fopdtEngine.restingPreset.timeToPeakMultiplier * fopdtPred.thetaDeadMin)
+                            max(1.0, ApogeeEngine.C_TPK * apogeeEngine.restingPreset.timeToPeakMultiplier * apogeePred.thetaDeadMin)
                         }
-                        val carryC = max(0.0, FopdtCarryoverEngine.K_SHAPE * fopdtPred.coreRateCPerMin * estTpkMin)
+                        val carryC = max(0.0, ApogeeEngine.K_SHAPE * apogeePred.coreRateCPerMin * estTpkMin)
                         val peakC = coreC + carryC
                         val tpkSec = estTpkMin * 60.0
                         CarryoverPredictionResult(
@@ -859,11 +1058,11 @@ data class ProbeState(
                         )
                     }
 
-                    FopdtCarryoverEngine.CookPhase.RESTING -> {
-                        solverModeLabel.value = "FOPDT REST"
-                        val peakC = max(coreC, fopdtPred.predictedPeakCoreC)
+                    ApogeeEngine.CookPhase.RESTING -> {
+                        solverModeLabel.value = "APOGEE REST"
+                        val peakC = max(coreC, apogeePred.predictedPeakCoreC)
                         val remRiseC = (peakC - coreC).coerceAtLeast(0.0)
-                        val tpkSec = (fopdtPred.estimatedTimeToPeakMin * 60.0).coerceAtLeast(0.0)
+                        val tpkSec = (apogeePred.estimatedTimeToPeakMin * 60.0).coerceAtLeast(0.0)
                         CarryoverPredictionResult(
                             peakCoreTempC = peakC,
                             timeToPeakSeconds = tpkSec,
@@ -873,9 +1072,9 @@ data class ProbeState(
                         )
                     }
 
-                    FopdtCarryoverEngine.CookPhase.PEAKED -> {
-                        solverModeLabel.value = "FOPDT PEAKED"
-                        val peakC = max(coreC, fopdtPred.predictedPeakCoreC)
+                    ApogeeEngine.CookPhase.PEAKED -> {
+                        solverModeLabel.value = "APOGEE PEAKED"
+                        val peakC = max(coreC, apogeePred.predictedPeakCoreC)
                         CarryoverPredictionResult(
                             peakCoreTempC = peakC,
                             timeToPeakSeconds = 0.0,
@@ -885,14 +1084,14 @@ data class ProbeState(
                         )
                     }
 
-                    FopdtCarryoverEngine.CookPhase.IDLE -> {
-                        solverModeLabel.value = "FOPDT IDLE"
+                    ApogeeEngine.CookPhase.IDLE -> {
+                        solverModeLabel.value = "APOGEE IDLE"
                         CarryoverPredictionResult(coreC, 0.0, target, doubleArrayOf(coreC), 2.0)
                     }
                 }
             }
 
-            // Early warm-up fallback (< 45s of samples before FOPDT Layer 1 confirms cooking)
+            // Early warm-up fallback (< 45s of samples before Apogee Layer 1 confirms cooking)
             isRestingModeState.value -> {
                 if (coolingStreakInRest >= 3 || flatRestSeconds >= 60.0) {
                     solverModeLabel.value = "POST-PEAK"

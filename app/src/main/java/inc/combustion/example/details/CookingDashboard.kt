@@ -43,6 +43,7 @@ import inc.combustion.example.R
 import inc.combustion.example.RestingEnvironment
 import inc.combustion.example.components.GlidePathSample
 import inc.combustion.example.components.ProbeState
+import inc.combustion.example.prediction.ApogeeEngine
 import inc.combustion.example.prediction.PhysicsPredictor
 import inc.combustion.example.theme.Combustion_Red
 import inc.combustion.example.theme.Combustion_Yellow
@@ -68,6 +69,7 @@ fun CookingDashboard(
     probeState: ProbeState,
     plotData: List<LoggedProbeDataPoint> = emptyList(),
     recordCount: Int = 0,
+    isDemoMode: Boolean = false,
     onSetTargetTempClick: () -> Unit = {},
     onExportCsvClick: () -> Unit = {},
     onMeatSelected: (MeatType) -> Unit
@@ -83,7 +85,7 @@ fun CookingDashboard(
     var zoneDisplay = "---"
     var suggestedPullCenterDisplay: Double? = null
 
-    if (solverMode == "COLD") {
+    if (solverMode == "COLD" || solverMode == "APOGEE IDLE") {
         zoneDisplay = "Heating..."
     } else if (predictedString != "---") {
         try {
@@ -111,12 +113,35 @@ fun CookingDashboard(
             modifier = Modifier.padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(
-                text = "GLIDE PATH ENGINE",
-                style = MaterialTheme.typography.overline,
-                color = Color.Gray,
-                letterSpacing = 2.sp
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "APOGEE ENGINE",
+                    style = MaterialTheme.typography.overline,
+                    color = Color(0xFFB0B8C1),
+                    letterSpacing = 2.sp
+                )
+                Surface(
+                    color = when {
+                        solverMode.contains("REST") -> Color(0xFF1B3A2F)
+                        solverMode.contains("PEAKED") -> Color(0xFF263238)
+                        solverMode.contains("REV-SEAR") -> Color(0xFF4A2511)
+                        else -> Color(0xFF23272D)
+                    },
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text(
+                        text = solverMode,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (solverMode.contains("REST")) Color(0xFF69F0AE) else Combustion_Yellow,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(14.dp))
 
@@ -173,7 +198,8 @@ fun CookingDashboard(
                 isOrthogonalHeating = probeState.isOrthogonalHeatingState.value,
                 orthogonalHalfThicknessM = probeState.estimatedHalfThicknessMetersState.value,
                 coreHeatingRateCPerS = probeState.coreHeatingRateCPerSState.value,
-                isRestingMode = probeState.isRestingModeState.value
+                isRestingMode = probeState.isRestingModeState.value,
+                isDemoMode = isDemoMode
             )
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -354,7 +380,9 @@ fun CookingDashboard(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            val exportLabel = if (recordCount > 0) {
+            val exportLabel = if (isDemoMode) {
+                "Export Demo Replay CSV ($recordCount Pts)"
+            } else if (recordCount > 0) {
                 "Export Cook CSV ($recordCount Logs)"
             } else {
                 "Export Live Snapshot CSV"
@@ -409,19 +437,28 @@ private fun PullStatusBanner(
     isOrthogonalHeating: Boolean,
     orthogonalHalfThicknessM: Double,
     coreHeatingRateCPerS: Double,
-    isRestingMode: Boolean
+    isRestingMode: Boolean,
+    isDemoMode: Boolean
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val predictor = remember { PhysicsPredictor() }
 
+    val apogeePhase = probeState.apogeePhaseState.value
+    val apogeeRateCPerMin = probeState.apogeeCoreRateCPerMinState.value
+    val predictedPeakC = probeState.rawPredictedRestingPeakC.value
+
     var secondsToPull by remember { mutableStateOf<Long?>(null) }
-    var alarmMuted by remember(displayTargetTemp) { mutableStateOf(false) }
+    // Default muted in fast-forward Demo Mode; user can tap bell to unmute/test chime anytime
+    var alarmMuted by remember(displayTargetTemp, isDemoMode) { mutableStateOf(isDemoMode) }
 
     LaunchedEffect(
         currentCoreTempC,
         ambientTempC,
         targetTempC,
+        predictedPeakC,
+        apogeePhase,
+        apogeeRateCPerMin,
         meatType,
         restingEnvironment,
         surfaceMoisturePhi,
@@ -433,7 +470,17 @@ private fun PullStatusBanner(
     ) {
         if (isRestingMode) {
             secondsToPull = 0L
-        } else if (currentCoreTempC > 0.0 && ambientTempC > 30.0) {
+        } else if (apogeePhase == ApogeeEngine.CookPhase.COOKING) {
+            val carryoverC = (predictedPeakC - currentCoreTempC).coerceAtLeast(0.0)
+            val pullTempC = targetTempC - carryoverC
+            val remainingC = pullTempC - currentCoreTempC
+            secondsToPull = when {
+                ambientTempC < targetTempC - 2.0 && currentCoreTempC < targetTempC -> -1L
+                remainingC <= 0.15 -> 0L
+                apogeeRateCPerMin > 0.05 -> ((remainingC / apogeeRateCPerMin) * 60.0).toLong().coerceIn(5L, 28_800L)
+                else -> null
+            }
+        } else if (!isDemoMode && currentCoreTempC > 0.0 && ambientTempC > 30.0) {
             secondsToPull = predictor.predictSecondsToPull(
                 temperaturesCelsius = temperaturesCelsius,
                 coreIndex = coreIndex,
@@ -456,7 +503,6 @@ private fun PullStatusBanner(
     }
 
     val currentDisplayTemp = probeState.toDisplayTemperature(currentCoreTempC)
-    val predictedPeakC = probeState.rawPredictedRestingPeakC.value
     val isInPullZone = !isRestingMode &&
         currentCoreTempC > 25.0 &&
         (
@@ -470,7 +516,6 @@ private fun PullStatusBanner(
             (suggestedPullCenterDisplay != null && currentDisplayTemp >= suggestedPullCenterDisplay - 3.0)
         )
 
-    // Repeat audible pull alarm every 20 seconds while in PULL NOW state unless muted
     LaunchedEffect(isInPullZone, alarmMuted) {
         if (isInPullZone && !alarmMuted) {
             while (true) {
@@ -478,7 +523,7 @@ private fun PullStatusBanner(
                 delay(5_000L)
             }
         } else if (!isInPullZone) {
-            alarmMuted = false
+            if (!isDemoMode) alarmMuted = false
             PullAlarmManager.resetCooldown()
         }
     }
@@ -517,11 +562,12 @@ private fun PullStatusBanner(
         else -> Color(0xFFB0B8C1)
     }
 
+    val solverLabel = probeState.solverModeLabel.value
     val headlineText: String
     val subText: String
     when {
         isRestingMode -> {
-            headlineText = if (probeState.solverModeLabel.value == "POST-PEAK") {
+            headlineText = if (solverLabel == "POST-PEAK" || solverLabel == "APOGEE PEAKED") {
                 "REST COMPLETE"
             } else {
                 "RESTING — TRACKING PEAK"
@@ -546,11 +592,11 @@ private fun PullStatusBanner(
             if (etaSecs > 0L) {
                 val hours = etaSecs / 3600L
                 val minutes = (etaSecs % 3600L) / 60L
-            headlineText = if (hours > 0L) {
-                "EST. TIME TO PULL: ${hours}h ${minutes}m"
-            } else {
-                "EST. TIME TO PULL: ${minutes} min"
-            }
+                headlineText = if (hours > 0L) {
+                    "EST. TIME TO PULL: ${hours}h ${minutes}m"
+                } else {
+                    "EST. TIME TO PULL: ${minutes} min"
+                }
                 subText = "Pull at ${zoneDisplay} to finish at ${displayTargetTemp}°"
             } else {
                 headlineText = "WARMING UP..."
@@ -595,7 +641,7 @@ private fun PullStatusBanner(
 
             IconButton(
                 onClick = {
-                    if (isInPullZone) {
+                    if (isInPullZone || isDemoMode) {
                         alarmMuted = !alarmMuted
                         if (!alarmMuted) {
                             PullAlarmManager.triggerPullChime(context, scope, force = true)

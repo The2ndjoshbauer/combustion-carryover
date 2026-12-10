@@ -14,7 +14,7 @@ import kotlin.math.sqrt
  * Utility for generating version-tagged CSV export filenames so every archived cook log
  * traces back to the exact prediction engine build.
  *
- * Example: ProbeData_10016A88_v2.4.0-fopdt_20261210095200.csv
+ * Example: ProbeData_10016A88_v2.5.0-apogee_20261210113000.csv
  */
 object CsvExportNaming {
     private val UNSAFE_CHARS = Regex("[^A-Za-z0-9._-]+")
@@ -54,17 +54,17 @@ object CsvExportNaming {
 }
 
 /**
- * Self-contained, library-free, strictly causal 3-Layer Carryover Prediction Engine
+ * Apogee — Self-contained, library-free, strictly causal 3-Layer Carryover Prediction Engine
  * validated across 12 Combustion CPT cook logs (15 detected episodes) with zero protein labels.
  *
  * Units: All temperatures in Celsius (°C), timestamps in seconds (Double).
  * Dimensionless physics scaling constants (C_TPK, K_SHAPE) are unit-invariant.
  *
  * Layer 1: Causal Phase State Machine (IDLE -> COOKING -> RESTING -> PEAKED, plus rev-sear S2)
- * Layer 2: Wet-Bulb-Capped Integral-Linear FOPDT Dead-Time Estimator (< 0.5 ms on Android)
+ * Layer 2: Wet-Bulb-Capped Integral-Linear Wavefront Dead-Time Estimator (< 0.5 ms on Android)
  * Layer 3: Live Post-Pull MAP Damped-Wave Peak Tracker (< 0.05 ms on Android)
  */
-class FopdtCarryoverEngine(
+class ApogeeEngine(
     initialPreset: RestingPreset = RestingPreset.CERAMIC_PLATE
 ) {
 
@@ -138,7 +138,7 @@ class FopdtCarryoverEngine(
         // MAP rest-tracker hyperparameters (in °C)
         private const val SIGMA_OBS_C = 0.14          // ~0.25°F sensor & smoothing noise
         private const val SIGMA_LOG_TP = 0.45         // log-normal prior width on time-to-peak
-        private const val SIGMA_A_STD_C = 1.94        // ~3.5°F prior std when FOPDT lock exists
+        private const val SIGMA_A_STD_C = 1.94        // ~3.5°F prior std when wavefront lock exists
         private const val SIGMA_A_WEAK_C = 5.56       // ~10.0°F prior std on uncalibrated short sear
     }
 
@@ -164,7 +164,7 @@ class FopdtCarryoverEngine(
     // Persisted cut thermal dead time (minutes) across Stage-1 -> Stage-2 reverse sears
     private var persistedThetaMin: Double? = null
 
-    // FOPDT refit cadence cache (refit every 3 samples = 15s during cooking, always refit on pull)
+    // Wavefront refit cadence cache (refit every 3 samples = 15s during cooking, always refit on pull)
     private var lastFitIdx: Int = -100
     private var cachedThetaMin: Double = 1.0
     private var cachedRmseC: Double = 99.0
@@ -193,7 +193,7 @@ class FopdtCarryoverEngine(
     fun sampleAt(index: Int): TelemetrySample = buffer[index]
 
     /**
-     * Feed a new 5-second BLE telemetry sample and receive the updated carryover prediction.
+     * Feed a new 5-second BLE (or simulated replay) telemetry sample and receive the updated prediction.
      */
     fun addSample(sample: TelemetrySample): CarryoverPrediction {
         buffer.add(sample)
@@ -305,7 +305,6 @@ class FopdtCarryoverEngine(
                         if (stepDrop >= stepThresh) pIdx-- else break
                     }
                     pullIdx = pIdx
-                    // Exact pre-pull prior at pullIdx before switching to RESTING
                     val prior = evaluatePrePull(pullIdx, forceRefit = true)
                     lastPrePullPrior = prior
                     val cookMin = (buffer[pullIdx].timestampSec - buffer[cookStartIdx].timestampSec) / 60.0
@@ -349,7 +348,7 @@ class FopdtCarryoverEngine(
     }
 
     // -------------------------------------------------------------------------
-    // LAYER 2: Wet-Bulb-Capped Integral-Linear FOPDT Estimator
+    // LAYER 2: Wet-Bulb-Capped Integral-Linear Wavefront Estimator
     // -------------------------------------------------------------------------
     private fun evaluatePrePull(endIdx: Int, forceRefit: Boolean): CarryoverPrediction {
         val startIdx = cookStartIdx
@@ -359,7 +358,7 @@ class FopdtCarryoverEngine(
 
         val shouldFit = forceRefit || (endIdx - lastFitIdx) >= 3 || (endIdx - startIdx) < 18
         if (shouldFit) {
-            val (thetaFitMin, rmseC) = fitFastFopdt(startIdx, endIdx)
+            val (thetaFitMin, rmseC) = fitWavefrontDeadTime(startIdx, endIdx)
             cachedThetaMin = thetaFitMin
             cachedRmseC = rmseC
             lastFitIdx = endIdx
@@ -397,7 +396,7 @@ class FopdtCarryoverEngine(
         )
     }
 
-    private fun fitFastFopdt(startIdx: Int, endIdx: Int): Pair<Double, Double> {
+    private fun fitWavefrontDeadTime(startIdx: Int, endIdx: Int): Pair<Double, Double> {
         val n = endIdx - startIdx + 1
         if (n < 12) return Pair(1.0, 99.0)
 
