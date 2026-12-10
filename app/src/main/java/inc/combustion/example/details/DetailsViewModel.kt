@@ -1,5 +1,7 @@
 package inc.combustion.example.details
 
+import inc.combustion.example.prediction.CsvExportNaming
+
 import android.util.Log
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -577,7 +579,11 @@ class DetailsViewModel (
         }
 
         val fileDateTimeFormatter = java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
-        val recommendedFileName = "ProbeData_${serial}_${now.format(fileDateTimeFormatter)}.csv"
+        val recommendedFileName = CsvExportNaming.buildRecommendedFileName(
+            serialNumber = serial,
+            versionName = BuildConfig.VERSION_NAME,
+            formattedTimestamp = now.format(fileDateTimeFormatter)
+        )
 
         return recommendedFileName to sb.toString()
     }
