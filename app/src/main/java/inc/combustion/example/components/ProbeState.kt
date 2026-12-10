@@ -8,7 +8,9 @@ import inc.combustion.example.CarryoverPredictionResult
 import inc.combustion.example.CarryoverPredictor
 import inc.combustion.example.MeatType
 import inc.combustion.example.RestingEnvironment
+import inc.combustion.example.prediction.FopdtCarryoverEngine
 import inc.combustion.framework.service.*
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
@@ -111,7 +113,7 @@ data class ProbeState(
     val slowComeUpPenaltyActive: MutableState<Boolean> = mutableStateOf(false),
     val collagenConversionPct: MutableState<Double> = mutableStateOf(0.0),
     val lastFlipOrLidEvent: MutableState<String> = mutableStateOf("Steady Heat"),
-    val solverModeLabel: MutableState<String> = mutableStateOf("AXIAL 1D"),
+    val solverModeLabel: MutableState<String> = mutableStateOf("FOPDT IDLE"),
     val isOrthogonalHeatingState: MutableState<Boolean> = mutableStateOf(false),
     val isRestingModeState: MutableState<Boolean> = mutableStateOf(false),
     val estimatedHalfThicknessMetersState: MutableState<Double> = mutableStateOf(0.015),
@@ -161,6 +163,15 @@ data class ProbeState(
     val glidePathHistory: SnapshotStateList<GlidePathSample> = mutableStateListOf()
     val historyVersion: MutableState<Int> = mutableStateOf(0)
 
+    // Primary v2.4.0 3-layer causal FOPDT + MAP carryover engine (fed on 5-second cadence)
+    val fopdtEngine = FopdtCarryoverEngine(
+        initialPreset = FopdtCarryoverEngine.RestingPreset.CERAMIC_PLATE
+    )
+    private var fopdtStartTimestampMs: Long = 0L
+    private var lastFopdtSampleTimestampMs: Long = 0L
+    private var latestFopdtPrediction: FopdtCarryoverEngine.CarryoverPrediction? = null
+
+    // Legacy Crank-Nicolson predictor retained for diffusivity/moisture metrics and early warm-up fallback
     private val predictor = CarryoverPredictor()
     private var activeSetPointC: Double? = null
     private var userTargetTemperatureC: Double? = null
@@ -179,7 +190,7 @@ data class ProbeState(
     private var lastUpdateTimestampMs: Long = 0L
     private var lastHistorySampleTimestampMs: Long = 0L
 
-    // Orthogonal Flux & Resting Relaxation State
+    // Orthogonal Flux & Resting Relaxation State (auxiliary telemetry / fallback)
     private var recentCookingAmbientC: Double = 23.0
     private var dCoreEmaCPerS: Double = 0.0
     private var vPerpCPerS: Double = 0.0
@@ -200,11 +211,17 @@ data class ProbeState(
 
     companion object {
         private const val PROBE_THERMAL_LAG_TAU_SECONDS = 4.5
+        // Downsample 1Hz BLE updates to the validated 5-second FOPDT cadence
+        private const val FOPDT_SAMPLE_INTERVAL_MS = 4800L
     }
 
     fun selectRestingEnvironment(environment: RestingEnvironment) {
         selectedRestingEnvironment.value = environment
         isWrapped.value = environment.isInsulated
+        fopdtEngine.restingPreset = FopdtCarryoverEngine.RestingPreset.fromNameOrDefault(
+            rawName = environment.name,
+            isWrapped = environment.isInsulated
+        )
         recalculateCarryover()
     }
 
@@ -228,6 +245,14 @@ data class ProbeState(
         activeSetPointC = null
         setPointTemperature.value = ""
         predictionMode.value = ProbePredictionMode.NONE.toString()
+        recalculateCarryover()
+    }
+
+    fun resetFopdtSession() {
+        fopdtEngine.reset()
+        fopdtStartTimestampMs = 0L
+        lastFopdtSampleTimestampMs = 0L
+        latestFopdtPrediction = null
         recalculateCarryover()
     }
 
@@ -262,6 +287,34 @@ data class ProbeState(
         return m
     }
 
+    /**
+     * Synthesizes a 2-second-resolution resting core trajectory along the canonical
+     * FOPDT carryover wave so USDA FSIS Salmonella Log10 pasteurization projections
+     * stay synchronized with the FOPDT peak and time-to-peak estimates.
+     */
+    private fun buildSyntheticRestTrajectory(
+        currentCoreC: Double,
+        predictedPeakC: Double,
+        timeToPeakSeconds: Double,
+        dtStepSeconds: Double = 2.0
+    ): DoubleArray {
+        val riseC = (predictedPeakC - currentCoreC).coerceAtLeast(0.0)
+        if (timeToPeakSeconds < dtStepSeconds || riseC < 0.05) {
+            return doubleArrayOf(currentCoreC)
+        }
+        val totalSeconds = (timeToPeakSeconds * 1.35).coerceAtMost(2400.0)
+        val steps = (totalSeconds / dtStepSeconds).roundToInt().coerceIn(2, 1200)
+        return DoubleArray(steps) { idx ->
+            val u = (idx * dtStepSeconds) / timeToPeakSeconds
+            val phi = if (u <= 1.0) {
+                1.0 - max(0.0, 1.0 - u).pow(1.85)
+            } else {
+                1.0 - 0.28 * (u - 1.0).pow(1.5)
+            }
+            currentCoreC + riseC * phi.coerceIn(0.0, 1.0)
+        }
+    }
+
     fun updateProbeState(state: Probe, downloads: Int) {
         macAddress.value = state.mac
         firmwareVersion.value = state.fwVersion?.toString() ?: ""
@@ -275,8 +328,8 @@ data class ProbeState(
         isUploading.value = (state.uploadState is ProbeUploadState.ProbeUploadInProgress)
         predictionIsStale.value = state.statusNotificationsStale
 
-        samplePeriod.value = if(state.sessionInfo != null) String.format("%d ms", state.sessionInfo?.let { it.samplePeriod.toLong() } ) else ""
-        batteryStatus.value = when(state.batteryStatus) { ProbeBatteryStatus.LOW_BATTERY -> "Low"; ProbeBatteryStatus.OK -> "Good" }
+        samplePeriod.value = if (state.sessionInfo != null) String.format("%d ms", state.sessionInfo?.let { it.samplePeriod.toLong() }) else ""
+        batteryStatus.value = when (state.batteryStatus) { ProbeBatteryStatus.LOW_BATTERY -> "Low"; ProbeBatteryStatus.OK -> "Good" }
 
         lastCoreIndex = state.virtualSensors.virtualCoreSensor.ordinal
         lastSurfaceIndex = (state.virtualSensors.virtualSurfaceSensor.ordinal + 3).coerceIn(0, 7)
@@ -304,8 +357,31 @@ data class ProbeState(
             val ambC = state.ambientTemperatureCelsius ?: rawTemps.getOrElse(7) { 0.0 }
             val surfC = state.surfaceTemperatureCelsius ?: rawTemps.getOrElse(lastSurfaceIndex) { 0.0 }
             val coreC = state.coreTemperatureCelsius ?: rawTemps.getOrElse(lastCoreIndex.coerceIn(0, 7)) { 0.0 }
+            val rawT7C = rawTemps.getOrElse(6) { surfC }
             currentCoreC = coreC
             currentSurfC = surfC
+
+            // Feed raw (unfiltered) virtual temps + T7 to FopdtCarryoverEngine on a 5-second cadence
+            if (coreC > 0.0 && (lastFopdtSampleTimestampMs == 0L || (nowMs - lastFopdtSampleTimestampMs) >= FOPDT_SAMPLE_INTERVAL_MS)) {
+                if (fopdtStartTimestampMs == 0L) {
+                    fopdtStartTimestampMs = nowMs
+                }
+                lastFopdtSampleTimestampMs = nowMs
+                val elapsedSec = (nowMs - fopdtStartTimestampMs) / 1000.0
+                fopdtEngine.restingPreset = FopdtCarryoverEngine.RestingPreset.fromNameOrDefault(
+                    rawName = selectedRestingEnvironment.value.name,
+                    isWrapped = isWrapped.value
+                )
+                latestFopdtPrediction = fopdtEngine.addSample(
+                    FopdtCarryoverEngine.TelemetrySample(
+                        timestampSec = elapsedSec,
+                        coreTempC = coreC,
+                        surfaceTempC = surfC,
+                        ambientTempC = ambC,
+                        t7TempC = rawT7C
+                    )
+                )
+            }
 
             val stemBiasC = if (ambC - surfC > 75.0) {
                 ((ambC - surfC - 75.0) * 0.016).coerceAtMost(2.0)
@@ -349,7 +425,7 @@ data class ProbeState(
 
             val maxIntC = maxInternalTempC(coreC)
 
-            // Hysteresis-debounced orthogonal/radial flux detection (covers both fast sears & 275°F roasts)
+            // Hysteresis-debounced orthogonal/radial flux detection (auxiliary diagnostic / warm-up fallback)
             val vAxial = predictor.computeAxialConductionRateCPerS(
                 temperatures = temperaturesCelsius,
                 coreIndex = lastCoreIndex,
@@ -368,84 +444,114 @@ data class ProbeState(
             }
             val isOrtho = isOrthogonalHeatingState.value
 
-            // Removal / Resting Mode with burner-turndown recovery
-            if (!isRestingModeState.value && coreC > 35.0 && dAmbRaw < -0.15) {
-                negAmbDropStreak++
-                if (negAmbDropStreak >= 2) {
-                    isRestingModeState.value = true
-                    restStartTimestampMs = nowMs
-                    steadyHotInRestStreak = 0
-                    peakSeenInRestC = coreC
-                    coolingStreakInRest = 0
-                    flatRestSeconds = 0.0
-                    dCoreAtPullCPerS = max(dCoreEmaCPerS, 0.005)
-                    val pullSlab = predictor.buildOrthogonalSlabProfile(
-                        coreTempC = coreC,
-                        vPerpCPerS = max(vPerpCPerS, dCoreEmaCPerS * 0.85),
-                        alpha = effectiveDiffusivityState.value,
-                        ambientTempC = max(ambC, recentCookingAmbientC),
-                        maxInternalTempC = maxIntC
-                    )
-                    halfThicknessAtPullM = pullSlab.halfThicknessMeters
-                    estimatedHalfThicknessMetersState.value = halfThicknessAtPullM
-                    restDecaySamples.clear()
-                    lastFlipOrLidEvent.value = "Removed / Resting"
-                }
-            } else if (!isRestingModeState.value) {
-                negAmbDropStreak = 0
-                when {
-                    previousSurfaceDerivativeCPerS > 0.02 && dSurfRaw < -0.20 && abs(dAmbRaw) < abs(dSurfRaw) * 1.8 -> {
-                        lastFlipOrLidEvent.value = "Flip Detected"
+            // Sync resting mode & event label with FOPDT Layer 1 once active, falling back to legacy detector early on
+            val fopdtPred = latestFopdtPrediction
+            if (fopdtPred != null && fopdtEngine.sampleCount() >= 9) {
+                when (fopdtPred.phase) {
+                    FopdtCarryoverEngine.CookPhase.RESTING -> {
+                        isRestingModeState.value = true
+                        lastFlipOrLidEvent.value = "Removed / Resting"
                     }
-                    dAmbRaw < -0.35 -> {
-                        lastFlipOrLidEvent.value = "Lid Opened"
+                    FopdtCarryoverEngine.CookPhase.PEAKED -> {
+                        isRestingModeState.value = true
+                        lastFlipOrLidEvent.value = "Post-Peak Cooling"
                     }
-                    abs(dSurfRaw) < 0.10 && abs(dAmbRaw) < 0.15 -> {
+                    FopdtCarryoverEngine.CookPhase.COOKING -> {
+                        isRestingModeState.value = false
+                        lastFlipOrLidEvent.value = when {
+                            fopdtPred.isInheritedReverseSear -> "Reverse-Sear S2"
+                            previousSurfaceDerivativeCPerS > 0.02 && dSurfRaw < -0.20 && abs(dAmbRaw) < abs(dSurfRaw) * 1.8 -> "Flip Detected"
+                            dAmbRaw < -0.35 -> "Lid Opened"
+                            else -> "Steady Heat"
+                        }
+                    }
+                    FopdtCarryoverEngine.CookPhase.IDLE -> {
+                        isRestingModeState.value = false
                         if (lastFlipOrLidEvent.value != "Steady Heat") {
                             lastFlipOrLidEvent.value = "Steady Heat"
                         }
                     }
                 }
             } else {
-                if (dAmbRaw > -0.05 && ambC > surfC + 15.0) {
-                    steadyHotInRestStreak++
-                } else {
-                    steadyHotInRestStreak = 0
-                }
-
-                if ((dAmbRaw > 0.25 && ambC > surfC + 20.0) || steadyHotInRestStreak >= 3) {
-                    isRestingModeState.value = false
-                    negAmbDropStreak = 0
-                    steadyHotInRestStreak = 0
-                    coolingStreakInRest = 0
-                    flatRestSeconds = 0.0
-                    lastFlipOrLidEvent.value = "Steady Heat"
-                } else {
-                    if (coreC > peakSeenInRestC + 0.02) {
+                // Legacy fallback during the initial 45-second buffer warm-up
+                if (!isRestingModeState.value && coreC > 35.0 && dAmbRaw < -0.15) {
+                    negAmbDropStreak++
+                    if (negAmbDropStreak >= 2) {
+                        isRestingModeState.value = true
+                        restStartTimestampMs = nowMs
+                        steadyHotInRestStreak = 0
                         peakSeenInRestC = coreC
                         coolingStreakInRest = 0
                         flatRestSeconds = 0.0
+                        dCoreAtPullCPerS = max(dCoreEmaCPerS, 0.005)
+                        val pullSlab = predictor.buildOrthogonalSlabProfile(
+                            coreTempC = coreC,
+                            vPerpCPerS = max(vPerpCPerS, dCoreEmaCPerS * 0.85),
+                            alpha = effectiveDiffusivityState.value,
+                            ambientTempC = max(ambC, recentCookingAmbientC),
+                            maxInternalTempC = maxIntC
+                        )
+                        halfThicknessAtPullM = pullSlab.halfThicknessMeters
+                        estimatedHalfThicknessMetersState.value = halfThicknessAtPullM
+                        restDecaySamples.clear()
+                        lastFlipOrLidEvent.value = "Removed / Resting"
+                    }
+                } else if (!isRestingModeState.value) {
+                    negAmbDropStreak = 0
+                    when {
+                        previousSurfaceDerivativeCPerS > 0.02 && dSurfRaw < -0.20 && abs(dAmbRaw) < abs(dSurfRaw) * 1.8 -> {
+                            lastFlipOrLidEvent.value = "Flip Detected"
+                        }
+                        dAmbRaw < -0.35 -> {
+                            lastFlipOrLidEvent.value = "Lid Opened"
+                        }
+                        abs(dSurfRaw) < 0.10 && abs(dAmbRaw) < 0.15 -> {
+                            if (lastFlipOrLidEvent.value != "Steady Heat") {
+                                lastFlipOrLidEvent.value = "Steady Heat"
+                            }
+                        }
+                    }
+                } else {
+                    if (dAmbRaw > -0.05 && ambC > surfC + 15.0) {
+                        steadyHotInRestStreak++
                     } else {
-                        if (coreC <= peakSeenInRestC - 0.10) {
-                            coolingStreakInRest++
-                        } else {
+                        steadyHotInRestStreak = 0
+                    }
+
+                    if ((dAmbRaw > 0.25 && ambC > surfC + 20.0) || steadyHotInRestStreak >= 3) {
+                        isRestingModeState.value = false
+                        negAmbDropStreak = 0
+                        steadyHotInRestStreak = 0
+                        coolingStreakInRest = 0
+                        flatRestSeconds = 0.0
+                        lastFlipOrLidEvent.value = "Steady Heat"
+                    } else {
+                        if (coreC > peakSeenInRestC + 0.02) {
+                            peakSeenInRestC = coreC
                             coolingStreakInRest = 0
-                        }
-                        if (dCoreEmaCPerS <= 0.0005) {
-                            flatRestSeconds += dtSec
-                        } else {
                             flatRestSeconds = 0.0
+                        } else {
+                            if (coreC <= peakSeenInRestC - 0.10) {
+                                coolingStreakInRest++
+                            } else {
+                                coolingStreakInRest = 0
+                            }
+                            if (dCoreEmaCPerS <= 0.0005) {
+                                flatRestSeconds += dtSec
+                            } else {
+                                flatRestSeconds = 0.0
+                            }
                         }
-                    }
-                    val tRestSec = ((nowMs - (restStartTimestampMs ?: nowMs)) / 1000.0).coerceAtLeast(0.0)
-                    if (dCoreEmaCPerS > 0.001) {
-                        restDecaySamples.add(tRestSec to dCoreEmaCPerS)
-                        if (restDecaySamples.size > 36) restDecaySamples.removeAt(0)
-                    }
-                    lastFlipOrLidEvent.value = if (coolingStreakInRest >= 3 || flatRestSeconds >= 60.0) {
-                        "Post-Peak Cooling"
-                    } else {
-                        "Removed / Resting"
+                        val tRestSec = ((nowMs - (restStartTimestampMs ?: nowMs)) / 1000.0).coerceAtLeast(0.0)
+                        if (dCoreEmaCPerS > 0.001) {
+                            restDecaySamples.add(tRestSec to dCoreEmaCPerS)
+                            if (restDecaySamples.size > 36) restDecaySamples.removeAt(0)
+                        }
+                        lastFlipOrLidEvent.value = if (coolingStreakInRest >= 3 || flatRestSeconds >= 60.0) {
+                            "Post-Peak Cooling"
+                        } else {
+                            "Removed / Resting"
+                        }
                     }
                 }
             }
@@ -521,7 +627,7 @@ data class ProbeState(
             T7.value = f(temperaturesCelsius[6]); T8.value = f(temperaturesCelsius[7])
         }
 
-        fun fmt(v: Double?) = v?.let { String.format("%.1f", convertTemperature(it)) } ?: "---"
+        fun fmt(v: Double?) = v?.let { String.format(Locale.US, "%.1f", convertTemperature(it)) } ?: "---"
 
         rawCoreTemperatureC.value = state.coreTemperatureCelsius ?: 0.0
         rawSurfaceTemperatureC.value = state.surfaceTemperatureCelsius ?: 0.0
@@ -537,11 +643,11 @@ data class ProbeState(
         prediction.value = state.predictionSeconds?.let { secs ->
             val mins = secs.toLong() / 60
             val remSecs = secs.toLong() % 60
-            String.format("%02d:%02d", mins, remSecs)
+            String.format(Locale.US, "%02d:%02d", mins, remSecs)
         } ?: "---"
 
-        uploadStatus.value = if(state.uploadState is ProbeUploadState.ProbeUploadInProgress) "Uploading..." else if (state.uploadState is ProbeUploadState.ProbeUploadComplete) "Complete" else "Connect"
-        recordRange.value = if(state.connectionState == DeviceConnectionState.CONNECTED) "${state.minSequenceNumber} : ${state.maxSequenceNumber}" else ""
+        uploadStatus.value = if (state.uploadState is ProbeUploadState.ProbeUploadInProgress) "Uploading..." else if (state.uploadState is ProbeUploadState.ProbeUploadComplete) "Complete" else "Connect"
+        recordRange.value = if (state.connectionState == DeviceConnectionState.CONNECTED) "${state.minSequenceNumber} : ${state.maxSequenceNumber}" else ""
         connectionDescription.value = state.connectionState.toString()
         virtualCoreSensor.value = state.virtualSensors.virtualCoreSensor.toString()
         virtualSurfaceSensor.value = state.virtualSensors.virtualSurfaceSensor.toString()
@@ -719,12 +825,74 @@ data class ProbeState(
         val alpha = effectiveDiffusivityState.value
         val maxIntC = maxInternalTempC(coreC)
 
+        val fopdtPred = latestFopdtPrediction
         val result: CarryoverPredictionResult = when {
             coreC < 25.0 && surfC <= env.ambientTempC + 2.0 && dCoreEmaCPerS < 0.005 -> {
                 solverModeLabel.value = "COLD"
                 CarryoverPredictionResult(coreC, 0.0, target, doubleArrayOf(coreC), 2.0)
             }
 
+            // Primary path: FOPDT Layer 2 (Cooking / Reverse-Sear) & Layer 3 (Live MAP Rest / Peaked)
+            fopdtPred != null && fopdtPred.phase != FopdtCarryoverEngine.CookPhase.IDLE -> {
+                when (fopdtPred.phase) {
+                    FopdtCarryoverEngine.CookPhase.COOKING -> {
+                        solverModeLabel.value = if (fopdtPred.isInheritedReverseSear) "FOPDT REV-SEAR" else "FOPDT COOK"
+                        // Instantaneously honor resting preset changes between 5-second BLE ticks
+                        val activeCookMin = if (fopdtEngine.sampleCount() > fopdtEngine.cookStartIdx) {
+                            (fopdtEngine.sampleAt(fopdtEngine.sampleCount() - 1).timestampSec -
+                                fopdtEngine.sampleAt(fopdtEngine.cookStartIdx).timestampSec) / 60.0
+                        } else 0.0
+                        val estTpkMin = if (activeCookMin < 5.0 && !fopdtPred.isInheritedReverseSear) {
+                            3.5 * fopdtEngine.restingPreset.timeToPeakMultiplier
+                        } else {
+                            max(1.0, FopdtCarryoverEngine.C_TPK * fopdtEngine.restingPreset.timeToPeakMultiplier * fopdtPred.thetaDeadMin)
+                        }
+                        val carryC = max(0.0, FopdtCarryoverEngine.K_SHAPE * fopdtPred.coreRateCPerMin * estTpkMin)
+                        val peakC = coreC + carryC
+                        val tpkSec = estTpkMin * 60.0
+                        CarryoverPredictionResult(
+                            peakCoreTempC = peakC,
+                            timeToPeakSeconds = tpkSec,
+                            pullTempC = target - carryC,
+                            restingCoreTrajectoryC = buildSyntheticRestTrajectory(coreC, peakC, tpkSec),
+                            dtStepSeconds = 2.0
+                        )
+                    }
+
+                    FopdtCarryoverEngine.CookPhase.RESTING -> {
+                        solverModeLabel.value = "FOPDT REST"
+                        val peakC = max(coreC, fopdtPred.predictedPeakCoreC)
+                        val remRiseC = (peakC - coreC).coerceAtLeast(0.0)
+                        val tpkSec = (fopdtPred.estimatedTimeToPeakMin * 60.0).coerceAtLeast(0.0)
+                        CarryoverPredictionResult(
+                            peakCoreTempC = peakC,
+                            timeToPeakSeconds = tpkSec,
+                            pullTempC = target - remRiseC,
+                            restingCoreTrajectoryC = buildSyntheticRestTrajectory(coreC, peakC, tpkSec),
+                            dtStepSeconds = 2.0
+                        )
+                    }
+
+                    FopdtCarryoverEngine.CookPhase.PEAKED -> {
+                        solverModeLabel.value = "FOPDT PEAKED"
+                        val peakC = max(coreC, fopdtPred.predictedPeakCoreC)
+                        CarryoverPredictionResult(
+                            peakCoreTempC = peakC,
+                            timeToPeakSeconds = 0.0,
+                            pullTempC = target,
+                            restingCoreTrajectoryC = doubleArrayOf(coreC),
+                            dtStepSeconds = 2.0
+                        )
+                    }
+
+                    FopdtCarryoverEngine.CookPhase.IDLE -> {
+                        solverModeLabel.value = "FOPDT IDLE"
+                        CarryoverPredictionResult(coreC, 0.0, target, doubleArrayOf(coreC), 2.0)
+                    }
+                }
+            }
+
+            // Early warm-up fallback (< 45s of samples before FOPDT Layer 1 confirms cooking)
             isRestingModeState.value -> {
                 if (coolingStreakInRest >= 3 || flatRestSeconds >= 60.0) {
                     solverModeLabel.value = "POST-PEAK"
@@ -813,13 +981,13 @@ data class ProbeState(
             }
         }
 
-        suggestedPullTemp.value = String.format("%.1f", convertTemperature(result.pullTempC))
+        suggestedPullTemp.value = String.format(Locale.US, "%.1f", convertTemperature(result.pullTempC))
         rawPredictedRestingPeakC.value = result.peakCoreTempC
-        predictedRestingPeakTemp.value = String.format("%.1f", convertTemperature(result.peakCoreTempC))
+        predictedRestingPeakTemp.value = String.format(Locale.US, "%.1f", convertTemperature(result.peakCoreTempC))
 
         val tPeakMin = result.timeToPeakSeconds / 60.0
         rawTimeToPeakMinutes.value = tPeakMin
-        timeToPeakMinutes.value = String.format("%.1f min", tPeakMin)
+        timeToPeakMinutes.value = String.format(Locale.US, "%.1f min", tPeakMin)
 
         val restLog10Add = ThermalDoseIntegrator.integrateTrajectorySalmonellaLog10(
             trajectoryC = result.restingCoreTrajectoryC,
@@ -831,6 +999,6 @@ data class ProbeState(
         historyVersion.value = historyVersion.value + 1
     }
 
-    private fun f(v: Double) = String.format("%.1f", convertTemperature(v))
+    private fun f(v: Double) = String.format(Locale.US, "%.1f", convertTemperature(v))
     private fun convertTemperature(temperature: Double) : Double { return convertTemperatureUnits(temperature) }
 }
