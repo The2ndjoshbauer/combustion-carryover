@@ -195,7 +195,7 @@ class ApogeeReplayTest {
         val post120Errors = mutableListOf<Double>()
         val post180Errors = mutableListOf<Double>()
 
-        println("=== APOGEE ENGINE v2.5.0 REPLAY REPORT (12 REAL COOK LOGS) ===")
+        println("=== APOGEE ENGINE v2.5.1 REPLAY REPORT (12 REAL COOK LOGS) ===")
         for (fixture in fixtures) {
             val eps = replayFixture(fixture)
             assertEquals("Unexpected episode count for ${fixture.label}", fixture.expectedEpisodes, eps.size)
@@ -260,12 +260,12 @@ class ApogeeReplayTest {
     fun versionTaggedCsvFilename_formatsApogeeBuildCleanly() {
         val dt = LocalDateTime.of(2026, 12, 10, 11, 30, 0)
         assertEquals(
-            "ProbeData_10016A88_v2.5.0-apogee_20261210113000.csv",
-            CsvExportNaming.buildRecommendedFileName("10016A88", "2.5.0-apogee", dt)
+            "ProbeData_10016A88_v2.5.1-apogee_20261210113000.csv",
+            CsvExportNaming.buildRecommendedFileName("10016A88", "2.5.1-apogee", dt)
         )
         assertEquals(
-            "ProbeData_DEMO_PICANHA_v2.5.0-apogee_20261210113000.csv",
-            CsvExportNaming.buildRecommendedFileName("DEMO_PICANHA", "v2.5.0-apogee", dt)
+            "ProbeData_DEMO_RIB_ROAST_v2.5.1-apogee_20261210113000.csv",
+            CsvExportNaming.buildRecommendedFileName("DEMO_RIB_ROAST", "v2.5.1-apogee", dt)
         )
     }
 
@@ -307,5 +307,44 @@ class ApogeeReplayTest {
         val avgMs = elapsedMs / samples.size
         println(String.format(Locale.US, "Apogee Picanha replay (%d ticks): %.1f ms total (%.4f ms/tick)", samples.size, elapsedMs, avgMs))
         assertTrue("Average tick latency ($avgMs ms) exceeded 2.0 ms budget", avgMs < 2.0)
+    }
+
+    @Test
+    fun replayNinePoundRibRoastMidCook_appliesThermalMassFloorAndExtendedRest() {
+        val fixture = CookFixture(
+            resourceName = "rib_roast_9lb_225f_500f.csv",
+            label = "9lb Rib Roast",
+            preset = ApogeeEngine.RestingPreset.WIRE_RACK,
+            expectedEpisodes = 2,
+            isStandardCook = false,
+            includeInPostPullMae = false
+        )
+        val eps = replayFixture(fixture)
+        assertEquals("9 lb rib roast should detect Stage 1 + Stage 2 sear", 2, eps.size)
+
+        val s1 = eps[0]
+        val s2 = eps[1]
+        assertTrue("Stage 1 mid-cook insertion should flag isMidCookInsertion", s1.prior.isMidCookInsertion)
+        assertTrue("Stage 1 diffusive tau floor should raise theta >= 15 min (got ${s1.prior.thetaDeadMin})", s1.prior.thetaDeadMin >= 15.0)
+        assertTrue("Stage 1 pre-pull carryover should be >= 6.0F (got ${s1.prePullPredCarryF}F)", s1.prePullPredCarryF >= 6.0)
+        assertTrue("Stage 2 6.9m sear should inherit Stage-1 theta", s2.prior.isInheritedReverseSear)
+        assertEquals(s1.prior.thetaDeadMin, s2.prior.thetaDeadMin, 1e-6)
+
+        // Verify live Layer 3 tracker does NOT collapse to 0 carryover at +22 min into the 43-min rest
+        val samples = loadSamples(fixture.resourceName)
+        val engine = ApogeeEngine(initialPreset = ApogeeEngine.RestingPreset.WIRE_RACK)
+        var screenshotCarryF = 0.0
+        var rest22MinCarryF = 0.0
+        for (s in samples) {
+            val pred = engine.addSample(s)
+            if (abs(s.timestampSec - 8760.0) <= 3.0) { // t = 146 min (Core ~113.5F)
+                screenshotCarryF = pred.predictedCarryoverC * 9.0 / 5.0
+            }
+            if (abs(s.timestampSec - 12300.0) <= 3.0) { // t = 205 min (+22m into rest, Core ~130.6F)
+                rest22MinCarryF = pred.predictedCarryoverC * 9.0 / 5.0
+            }
+        }
+        assertTrue("At t=146m (Core 113.5F), carryover should be >= 7.5F (got $screenshotCarryF)", screenshotCarryF >= 7.5)
+        assertTrue("At +22m into rest, Layer 3 must still predict > 3.0F remaining rise (got $rest22MinCarryF)", rest22MinCarryF > 3.0)
     }
 }

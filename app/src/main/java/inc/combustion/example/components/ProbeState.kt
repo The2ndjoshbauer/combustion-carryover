@@ -305,7 +305,7 @@ data class ProbeState(
         batteryStatus.value = "Demo"
         samplePeriod.value = "5000 ms"
         macAddress.value = "DEMO:APOGEE:V2.5"
-        firmwareVersion.value = "v2.5.0-apogee"
+        firmwareVersion.value = "v2.5.1-apogee"
         hardwareRevision.value = "Simulated CPT"
         uploadStatus.value = "Replay"
         predictionIsStale.value = false
@@ -1184,9 +1184,10 @@ data class ProbeState(
         rawPredictedRestingPeakC.value = result.peakCoreTempC
         predictedRestingPeakTemp.value = String.format(Locale.US, "%.1f", convertTemperature(result.peakCoreTempC))
 
+        val tPeakSec = result.timeToPeakSeconds.roundToInt().coerceAtLeast(0)
         val tPeakMin = result.timeToPeakSeconds / 60.0
         rawTimeToPeakMinutes.value = tPeakMin
-        timeToPeakMinutes.value = String.format(Locale.US, "%.1f min", tPeakMin)
+        timeToPeakMinutes.value = String.format(Locale.US, "%d:%02d", tPeakSec / 60, tPeakSec % 60)
 
         val restLog10Add = ThermalDoseIntegrator.integrateTrajectorySalmonellaLog10(
             trajectoryC = result.restingCoreTrajectoryC,

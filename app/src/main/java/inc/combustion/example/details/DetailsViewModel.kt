@@ -47,6 +47,7 @@ class DetailsViewModel(
     val probeState = ProbeState(serialNumber, temperatureUnitsConversion)
     val probeData = mutableStateListOf<LoggedProbeDataPoint>()
     val probeDataStartTimestamp = mutableStateOf(Date())
+    val isExportingCsv = mutableStateOf(false)
 
     // Hardware-free Demo Replay state
     val demoScenario: DemoCookScenario? = DemoCookCatalog.findBySerial(serialNumber)
@@ -337,6 +338,27 @@ class DetailsViewModel(
         }
     }
 
+    /**
+     * Generates the Apogee CSV export off the UI main thread so multi-hour roasts (3,000+ rows)
+     * never freeze or trigger an Android ANR/crash on export.
+     */
+    fun exportShareDataAsync(onReady: (String, String) -> Unit) {
+        if (isExportingCsv.value) return
+        isExportingCsv.value = true
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.Default) {
+                    getShareData()
+                }
+                onReady(result.first, result.second)
+            } catch (e: Exception) {
+                Log.e(LOG_TAG, "Async CSV export failed: $e")
+            } finally {
+                isExportingCsv.value = false
+            }
+        }
+    }
+
     fun getShareData(): Pair<String, String> {
         val appVersionName = "${BuildConfig.APPLICATION_ID} ${BuildConfig.VERSION_NAME} ${BuildConfig.BUILD_TYPE}"
         val probe = if (isDemoMode) null else deviceManager.probe(probeState.serialNumber)
@@ -578,8 +600,8 @@ class DetailsViewModel(
                         elapsedSec,
                         dataPoint.sessionId.toString(),
                         dataPoint.sequenceNumber.toString(),
-                        rawVals[0], rawVals[1], rawVals[2], rawVals[3],
-                        rawVals[4], rawVals[5], rawVals[6], rawVals[7],
+                        rawVals.getOrElse(0) { 0.0 }, rawVals.getOrElse(1) { 0.0 }, rawVals.getOrElse(2) { 0.0 }, rawVals.getOrElse(3) { 0.0 },
+                        rawVals.getOrElse(4) { 0.0 }, rawVals.getOrElse(5) { 0.0 }, rawVals.getOrElse(6) { 0.0 }, rawVals.getOrElse(7) { 0.0 },
                         coreTempC, surfTempC, ambTempC,
                         dataPoint.estimatedCoreTemperature,
                         dataPoint.predictionSetPointTemperature,

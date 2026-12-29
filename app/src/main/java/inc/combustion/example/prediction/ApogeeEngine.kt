@@ -14,7 +14,7 @@ import kotlin.math.sqrt
  * Utility for generating version-tagged CSV export filenames so every archived cook log
  * traces back to the exact prediction engine build.
  *
- * Example: ProbeData_10016A88_v2.5.0-apogee_20261210113000.csv
+ * Example: ProbeData_10016A88_v2.5.1-apogee_20261221184241.csv
  */
 object CsvExportNaming {
     private val UNSAFE_CHARS = Regex("[^A-Za-z0-9._-]+")
@@ -54,15 +54,17 @@ object CsvExportNaming {
 }
 
 /**
- * Apogee — Self-contained, library-free, strictly causal 3-Layer Carryover Prediction Engine
- * validated across 12 Combustion CPT cook logs (15 detected episodes) with zero protein labels.
+ * Apogee v2.5.1 — Self-contained, library-free, strictly causal 3-Layer Carryover Prediction Engine
+ * validated across 13 Combustion CPT cook logs (steaks, roasts, reverse sears, and 9 lb standing rib roast)
+ * with zero protein labels.
  *
  * Units: All temperatures in Celsius (°C), timestamps in seconds (Double).
  * Dimensionless physics scaling constants (C_TPK, K_SHAPE) are unit-invariant.
  *
  * Layer 1: Causal Phase State Machine (IDLE -> COOKING -> RESTING -> PEAKED, plus rev-sear S2)
- * Layer 2: Wet-Bulb-Capped Integral-Linear Wavefront Dead-Time Estimator (< 0.5 ms on Android)
- * Layer 3: Live Post-Pull MAP Damped-Wave Peak Tracker (< 0.05 ms on Android)
+ * Layer 2: Wet-Bulb-Capped Integral-Linear Wavefront Dead-Time Estimator with diffusive tau floor
+ *          for mid-cook insertions and high-thermal-mass roasts (< 0.5 ms on Android)
+ * Layer 3: Live Post-Pull MAP Damped-Wave Peak Tracker with adaptive horizon & prior relaxation
  */
 class ApogeeEngine(
     initialPreset: RestingPreset = RestingPreset.CERAMIC_PLATE
@@ -111,7 +113,8 @@ class ApogeeEngine(
         val thetaDeadMin: Double,
         val coreRateCPerMin: Double,
         val fitRmseC: Double,
-        val isInheritedReverseSear: Boolean
+        val isInheritedReverseSear: Boolean,
+        val isMidCookInsertion: Boolean = false
     ) {
         fun suggestedPullTempC(targetPeakC: Double): Double =
             targetPeakC - predictedCarryoverC
@@ -119,6 +122,12 @@ class ApogeeEngine(
         fun isInPullZone(targetPeakC: Double, toleranceC: Double = 0.25): Boolean =
             phase == CookPhase.COOKING && predictedPeakCoreC >= (targetPeakC - toleranceC)
     }
+
+    private data class WavefrontFit(
+        val thetaMin: Double,
+        val tauMin: Double,
+        val rmseC: Double
+    )
 
     companion object {
         // Empirical physics scaling constants (dimensionless, unit-invariant across °C and °F)
@@ -130,16 +139,24 @@ class ApogeeEngine(
         private const val ROOM_REF_C = 23.89          // 75.0°F ambient cooling reference
         private const val COOK_START_AMB_C = 57.22    // 135.0°F minimum active cooking ambient
         private const val COOK_START_DELTA_C = 12.22  // 22.0°F ambient-above-core margin
+        private const val MID_COOK_GRADIENT_C = 8.33  // 15.0°F Surf-Core gradient already present at cook entry
         private const val REENTRY_AMB_C = 65.56       // 150.0°F reverse-sear S2 re-entry ambient
         private const val REENTRY_DELTA_C = 16.67     // 30.0°F re-entry ambient-above-core margin
         private const val REMOVAL_DROP_C = 5.56       // 10.0°F core drop in 15s = probe pulled from meat
         private const val REMOVAL_MAX_CORE_C = 51.67  // 125.0°F max core after removal drop
 
+        // Large-roast wavefront & reverse-sear bounds
+        private const val MAX_WAVEFRONT_LAG_SEC = 2100.0   // 35 min max dead-time search (supports 9+ lb bone-in roasts)
+        private const val MAX_THETA_FLOOR_MIN = 28.0       // Ceiling on diffusive tau-based dead-time floor
+        private const val DIFFUSIVE_THETA_PER_TAU = 0.085  // Dimensionless theta/tau floor when wavefront lag is masked
+        private const val REV_SEAR_INHERIT_WINDOW_MIN = 8.0 // Keep Stage-1 theta through 6–8 min 500°F roast sears
+
         // MAP rest-tracker hyperparameters (in °C)
         private const val SIGMA_OBS_C = 0.14          // ~0.25°F sensor & smoothing noise
         private const val SIGMA_LOG_TP = 0.45         // log-normal prior width on time-to-peak
+        private const val SIGMA_LOG_TP_RELAXED = 0.85 // relaxed log-normal width if rest outlasts pre-pull prior
         private const val SIGMA_A_STD_C = 1.94        // ~3.5°F prior std when wavefront lock exists
-        private const val SIGMA_A_WEAK_C = 5.56       // ~10.0°F prior std on uncalibrated short sear
+        private const val SIGMA_A_WEAK_C = 5.56       // ~10.0°F prior std on uncalibrated sear or exceeded prior
     }
 
     var restingPreset: RestingPreset = initialPreset
@@ -158,15 +175,19 @@ class ApogeeEngine(
     var lastPrePullPrior: CarryoverPrediction? = null
         private set
 
+    var isMidCookInsertion: Boolean = false
+        private set
+
     private var hotStreak: Int = 0
     private var dropStreak: Int = 0
 
     // Persisted cut thermal dead time (minutes) across Stage-1 -> Stage-2 reverse sears
     private var persistedThetaMin: Double? = null
 
-    // Wavefront refit cadence cache (refit every 3 samples = 15s during cooking, always refit on pull)
+    // Wavefront refit cadence cache
     private var lastFitIdx: Int = -100
     private var cachedThetaMin: Double = 1.0
+    private var cachedTauMin: Double = 30.0
     private var cachedRmseC: Double = 99.0
 
     // Locked pre-pull prior handed off to Layer 3 when pull is confirmed
@@ -180,11 +201,13 @@ class ApogeeEngine(
         cookStartIdx = 0
         pullIdx = -1
         lastPrePullPrior = null
+        isMidCookInsertion = false
         hotStreak = 0
         dropStreak = 0
         persistedThetaMin = null
         lastFitIdx = -100
         cachedThetaMin = 1.0
+        cachedTauMin = 30.0
         cachedRmseC = 99.0
     }
 
@@ -207,7 +230,8 @@ class ApogeeEngine(
                 thetaDeadMin = persistedThetaMin ?: 0.0,
                 coreRateCPerMin = 0.0,
                 fitRmseC = 0.0,
-                isInheritedReverseSear = false
+                isInheritedReverseSear = false,
+                isMidCookInsertion = isMidCookInsertion
             )
         }
 
@@ -223,7 +247,8 @@ class ApogeeEngine(
                 thetaDeadMin = persistedThetaMin ?: 0.0,
                 coreRateCPerMin = 0.0,
                 fitRmseC = 0.0,
-                isInheritedReverseSear = false
+                isInheritedReverseSear = false,
+                isMidCookInsertion = isMidCookInsertion
             )
 
             CookPhase.COOKING -> evaluatePrePull(i, forceRefit = false)
@@ -275,6 +300,8 @@ class ApogeeEngine(
                         bestK = k
                     }
                     cookStartIdx = bestK
+                    isMidCookInsertion = (persistedThetaMin == null &&
+                        (cur.surfaceTempC - cur.coreTempC) >= MID_COOK_GRADIENT_C)
                     phase = CookPhase.COOKING
                     dropStreak = 0
                     lastFitIdx = -100
@@ -337,6 +364,7 @@ class ApogeeEngine(
                         phase = CookPhase.COOKING
                     } else {
                         cookStartIdx = max(0, i - 6)
+                        isMidCookInsertion = false
                         phase = CookPhase.COOKING
                         lastFitIdx = -100
                     }
@@ -355,25 +383,39 @@ class ApogeeEngine(
         val cur = buffer[endIdx]
         val v60 = trailingSlopeCPerMin(endIdx, 60.0).coerceAtLeast(0.0)
         val cookMin = (cur.timestampSec - buffer[startIdx].timestampSec) / 60.0
+        val cookSamples = endIdx - startIdx + 1
 
-        val shouldFit = forceRefit || (endIdx - lastFitIdx) >= 3 || (endIdx - startIdx) < 18
+        // Refit every 15s early in cook, scaling up to every 60s on multi-hour roasts (always refit on pull)
+        val refitStride = max(3, min(12, cookSamples / 100))
+        val shouldFit = forceRefit || (endIdx - lastFitIdx) >= refitStride || cookSamples < 18
         if (shouldFit) {
-            val (thetaFitMin, rmseC) = fitWavefrontDeadTime(startIdx, endIdx)
-            cachedThetaMin = thetaFitMin
-            cachedRmseC = rmseC
+            val fit = fitWavefrontDeadTime(startIdx, endIdx)
+            cachedThetaMin = fit.thetaMin
+            cachedTauMin = fit.tauMin
+            cachedRmseC = fit.rmseC
             lastFitIdx = endIdx
         }
 
         val inherited: Boolean
         val thetaUsedMin: Double
-        if (cookMin < 5.0 && persistedThetaMin != null) {
+        if (cookMin < REV_SEAR_INHERIT_WINDOW_MIN && persistedThetaMin != null) {
             thetaUsedMin = persistedThetaMin!!
             inherited = true
         } else {
-            thetaUsedMin = cachedThetaMin
+            val thetaRaw = cachedThetaMin
+            val tauGateMin = if (isMidCookInsertion) 60.0 else 90.0
+            thetaUsedMin = if (
+                cookMin >= 8.0 &&
+                cachedTauMin >= tauGateMin &&
+                cachedTauMin > 25.0 * max(0.5, thetaRaw)
+            ) {
+                max(thetaRaw, min(MAX_THETA_FLOOR_MIN, DIFFUSIVE_THETA_PER_TAU * cachedTauMin))
+            } else {
+                thetaRaw
+            }
             inherited = false
             if (cookMin >= 8.0 && cachedRmseC < 1.95) {
-                persistedThetaMin = cachedThetaMin
+                persistedThetaMin = thetaUsedMin
             }
         }
 
@@ -392,21 +434,33 @@ class ApogeeEngine(
             thetaDeadMin = thetaUsedMin,
             coreRateCPerMin = v60,
             fitRmseC = cachedRmseC,
-            isInheritedReverseSear = inherited
+            isInheritedReverseSear = inherited,
+            isMidCookInsertion = isMidCookInsertion
         )
     }
 
-    private fun fitWavefrontDeadTime(startIdx: Int, endIdx: Int): Pair<Double, Double> {
-        val n = endIdx - startIdx + 1
-        if (n < 12) return Pair(1.0, 99.0)
+    private fun fitWavefrontDeadTime(startIdx: Int, endIdx: Int): WavefrontFit {
+        val nFull = endIdx - startIdx + 1
+        if (nFull < 12) return WavefrontFit(1.0, 30.0, 99.0)
 
-        val t = DoubleArray(n) { buffer[startIdx + it].timestampSec }
-        val tc = DoubleArray(n) { buffer[startIdx + it].coreTempC }
-        val teff = DoubleArray(n) { min(buffer[startIdx + it].ambientTempC, WET_BULB_CAP_C) }
+        // Exact full resolution up to 1,400 samples (~116 min); decimate only on ultra-long multi-hour roasts
+        val stride = if (nFull <= 1400) 1 else max(1, nFull / 350)
+        val idxList = ArrayList<Int>(if (stride == 1) nFull else (nFull / stride) + 2)
+        var cursor = startIdx
+        while (cursor <= endIdx) {
+            idxList.add(cursor)
+            cursor += stride
+        }
+        if (idxList.last() != endIdx) idxList.add(endIdx)
+
+        val n = idxList.size
+        val t = DoubleArray(n) { buffer[idxList[it]].timestampSec }
+        val tc = DoubleArray(n) { buffer[idxList[it]].coreTempC }
+        val teff = DoubleArray(n) { min(buffer[idxList[it]].ambientTempC, WET_BULB_CAP_C) }
 
         val dt = DoubleArray(n - 1) { t[it + 1] - t[it] }
         val dtMed = (t[n - 1] - t[0]) / (n - 1).coerceAtLeast(1)
-        val maxK = min((1200.0 / dtMed).toInt(), n / 2).coerceAtLeast(1)
+        val maxK = min((MAX_WAVEFRONT_LAG_SEC / dtMed).toInt(), n / 2).coerceAtLeast(1)
 
         val tc0 = tc[0]
         val y = DoubleArray(n) { tc[it] - tc0 }
@@ -418,6 +472,7 @@ class ApogeeEngine(
         val tDel = DoubleArray(n)
         val pred = DoubleArray(n)
 
+        var lastEvalTau = 1800.0
         fun evalLag(k: Int): Double {
             for (j in 0 until n) {
                 tDel[j] = if (j < k) tc0 else teff[j - k]
@@ -435,6 +490,7 @@ class ApogeeEngine(
             val lam = dotXY / dotXX
             if (lam <= 1e-6) return 1e18
             val tau = (1.0 / lam).coerceIn(30.0, 30000.0)
+            lastEvalTau = tau
 
             pred[0] = tc0
             var sumSq = 0.0
@@ -450,25 +506,33 @@ class ApogeeEngine(
 
         var bestMse = 1e18
         var bestK = 1
+        var bestTauSec = 1800.0
+        val coarseStep = if (stride == 1) 3 else 2
         var k = 1
         while (k <= maxK) {
             val mse = evalLag(k)
             if (mse < bestMse) {
                 bestMse = mse
                 bestK = k
+                bestTauSec = lastEvalTau
             }
-            k += 3
+            k += coarseStep
         }
-        val fineStart = max(1, bestK - 3)
-        val fineEnd = min(maxK, bestK + 3)
+        val fineStart = max(1, bestK - coarseStep)
+        val fineEnd = min(maxK, bestK + coarseStep)
         for (kf in fineStart..fineEnd) {
             val mse = evalLag(kf)
             if (mse < bestMse) {
                 bestMse = mse
                 bestK = kf
+                bestTauSec = lastEvalTau
             }
         }
-        return Pair((bestK * dtMed) / 60.0, sqrt(bestMse))
+        return WavefrontFit(
+            thetaMin = (bestK * dtMed) / 60.0,
+            tauMin = bestTauSec / 60.0,
+            rmseC = sqrt(bestMse)
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -501,23 +565,31 @@ class ApogeeEngine(
                 thetaDeadMin = persistedThetaMin ?: 0.0,
                 coreRateCPerMin = trailingSlopeCPerMin(endIdx, 30.0),
                 fitRmseC = 0.0,
-                isInheritedReverseSear = false
+                isInheritedReverseSear = false,
+                isMidCookInsertion = isMidCookInsertion
             )
         }
 
-        val tpMin = max(0.8, dtMin[m - 1] * 0.85)
-        val tpMax = 30.0
-        val gridCount = 40
-        val logRatio = ln(tpMax / tpMin)
+        val elapsedRestMin = dtMin[m - 1]
+        val tpMin = max(0.8, elapsedRestMin * 0.85)
+        // Standard 30m horizon for normal steaks/roasts; automatically expands for mega-roasts & long rests
+        val priorHorizon = if (restPriorTimeMin > 22.0) restPriorTimeMin * 2.0 else 30.0
+        val tpMax = max(30.0, max(priorHorizon, elapsedRestMin * 1.6))
+        val gridCount = if (tpMax <= 30.01) 40 else 50
+        val logRatio = ln(max(tpMax, tpMin * 1.01) / tpMin)
+
+        // Adaptive prior relaxation so Layer 3 never fights a live thermometer exceeding a low prior
+        val effSigmaA = if (obsMax > 1.25 * restPriorDeltaC) SIGMA_A_WEAK_C else restPriorSigmaC
+        val effSigmaLogTp = if (elapsedRestMin > 1.1 * restPriorTimeMin) SIGMA_LOG_TP_RELAXED else SIGMA_LOG_TP
 
         val invSigObs2 = 1.0 / (SIGMA_OBS_C * SIGMA_OBS_C)
-        val lamA = 1.0 / (restPriorSigmaC * restPriorSigmaC)
-        val invSigLogTp2 = 1.0 / (SIGMA_LOG_TP * SIGMA_LOG_TP)
+        val lamA = 1.0 / (effSigmaA * effSigmaA)
+        val invSigLogTp2 = 1.0 / (effSigmaLogTp * effSigmaLogTp)
         val logTp0 = ln(max(restPriorTimeMin, 0.8))
 
         var bestObj = 1e18
         var bestA = max(obsMax, restPriorDeltaC)
-        var bestTp = max(restPriorTimeMin, dtMin[m - 1])
+        var bestTp = max(restPriorTimeMin, elapsedRestMin)
 
         for (g in 0 until gridCount) {
             val tp = tpMin * exp(logRatio * g / (gridCount - 1))
@@ -546,7 +618,7 @@ class ApogeeEngine(
 
         val predPeakC = pullSample.coreTempC + bestA
         val remRiseC = max(0.0, predPeakC - cur.coreTempC)
-        val remTimeMin = max(0.0, bestTp - dtMin[m - 1])
+        val remTimeMin = max(0.0, bestTp - elapsedRestMin)
 
         return CarryoverPrediction(
             phase = CookPhase.RESTING,
@@ -556,7 +628,8 @@ class ApogeeEngine(
             thetaDeadMin = persistedThetaMin ?: 0.0,
             coreRateCPerMin = trailingSlopeCPerMin(endIdx, 30.0),
             fitRmseC = 0.0,
-            isInheritedReverseSear = false
+            isInheritedReverseSear = false,
+            isMidCookInsertion = isMidCookInsertion
         )
     }
 

@@ -70,6 +70,7 @@ fun CookingDashboard(
     plotData: List<LoggedProbeDataPoint> = emptyList(),
     recordCount: Int = 0,
     isDemoMode: Boolean = false,
+    isExportingCsv: Boolean = false,
     onSetTargetTempClick: () -> Unit = {},
     onExportCsvClick: () -> Unit = {},
     onMeatSelected: (MeatType) -> Unit
@@ -380,16 +381,16 @@ fun CookingDashboard(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            val exportLabel = if (isDemoMode) {
-                "Export Demo Replay CSV ($recordCount Pts)"
-            } else if (recordCount > 0) {
-                "Export Cook CSV ($recordCount Logs)"
-            } else {
-                "Export Live Snapshot CSV"
+            val exportLabel = when {
+                isExportingCsv -> "Exporting CSV..."
+                isDemoMode -> "Export Demo Replay CSV ($recordCount Pts)"
+                recordCount > 0 -> "Export Cook CSV ($recordCount Logs)"
+                else -> "Export Live Snapshot CSV"
             }
 
             Button(
                 onClick = onExportCsvClick,
+                enabled = !isExportingCsv,
                 colors = ButtonDefaults.buttonColors(
                     backgroundColor = Combustion_Yellow,
                     contentColor = Color.Black
@@ -665,25 +666,30 @@ private fun PullStatusBanner(
 @Composable
 private fun CleanSummaryRow(probeState: ProbeState) {
     val selectedMeat = probeState.selectedMeatType.value
-    val targetLog10 = selectedMeat.targetSalmonellaLog10
+    val targetLog10 = selectedMeat.targetSalmonellaLog10.coerceAtLeast(0.1)
     val liveLog10 = probeState.livePasteurizationLog10.value
     val restLog10 = probeState.projectedRestPasteurizationLog10.value
 
-    val safetyStatusLabel: String
-    val safetyBadgeColor: Color
-    when {
-        liveLog10 >= targetLog10 -> {
-            safetyStatusLabel = "PASTEURIZED"
-            safetyBadgeColor = Color(0xFF00C853)
-        }
-        restLog10 >= targetLog10 -> {
-            safetyStatusLabel = "SAFE AT REST"
-            safetyBadgeColor = Combustion_Yellow
-        }
-        else -> {
-            safetyStatusLabel = "COOKING"
-            safetyBadgeColor = Color(0xFF90A4AE)
-        }
+    val livePct = ((liveLog10 / targetLog10) * 100.0).roundToInt().coerceIn(0, 100)
+    val restPct = ((restLog10 / targetLog10) * 100.0).roundToInt().coerceIn(0, 100)
+
+    val safetyPctColor = when {
+        livePct >= 100 -> Color(0xFF00C853)
+        restPct >= 100 -> Combustion_Yellow
+        else -> Color.White
+    }
+    val safetySubLabel = when {
+        livePct >= 100 -> "Safe to eat"
+        restPct >= 100 -> "100% after rest"
+        restPct > livePct -> "${restPct}% after rest"
+        else -> "Cooking"
+    }
+
+    val solverMode = probeState.solverModeLabel.value
+    val countdownText = when {
+        solverMode == "APOGEE PEAKED" || solverMode == "POST-PEAK" -> "Peak reached"
+        probeState.timeToPeakMinutes.value == "---" -> "Peaks in --:--"
+        else -> "Peaks in ${probeState.timeToPeakMinutes.value}"
     }
 
     Row(
@@ -692,7 +698,7 @@ private fun CleanSummaryRow(probeState: ProbeState) {
             .testTag("physics_telemetry_summary_panel"),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Tile 1: Resting Peak & Time to Peak
+        // Tile 1: Resting Peak & MM:SS Countdown
         Column(
             modifier = Modifier
                 .weight(1f)
@@ -716,13 +722,13 @@ private fun CleanSummaryRow(probeState: ProbeState) {
                 color = Combustion_Yellow
             )
             Text(
-                text = "Peaks in ${probeState.timeToPeakMinutes.value}",
+                text = countdownText,
                 style = MaterialTheme.typography.caption,
                 color = Color(0xFFD5DCE2)
             )
         }
 
-        // Tile 2: Food Safety (FSIS Log-Kill)
+        // Tile 2: Simplified Food Safety (% Completion)
         Column(
             modifier = Modifier
                 .weight(1f)
@@ -736,17 +742,19 @@ private fun CleanSummaryRow(probeState: ProbeState) {
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = safetyStatusLabel,
-                style = MaterialTheme.typography.h6,
+                text = "${livePct}%",
+                style = MaterialTheme.typography.h5,
                 fontWeight = FontWeight.Bold,
-                color = safetyBadgeColor,
+                color = safetyPctColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = String.format(Locale.US, "%.1f / %.1f log₁₀ kill", restLog10, targetLog10),
+                text = safetySubLabel,
                 style = MaterialTheme.typography.caption,
-                color = Color(0xFFD5DCE2)
+                color = Color(0xFFD5DCE2),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -776,42 +784,56 @@ fun GlidePathRealTimeChart(
         targetTempC
     ) {
         value = withContext(Dispatchers.Default) {
-            val predictor = CarryoverPredictor()
             val merged = ArrayList<GlidePathSample>()
 
             if (loggedSnapshot.isNotEmpty()) {
-                val step = max(1, loggedSnapshot.size / 90)
-                var idx = 0
-                while (idx < loggedSnapshot.size) {
-                    val dp = loggedSnapshot[idx]
-                    val coreIdx = dp.virtualCoreSensor.ordinal.coerceIn(0, 6)
-                    val surfIdx = (dp.virtualSurfaceSensor.ordinal + 3).coerceIn(coreIdx + 1, 7)
-                    val rawVals = dp.temperatures.values
-                    val spanCount = surfIdx - coreIdx + 1
-                    val prof = DoubleArray(spanCount) { i -> rawVals.getOrElse(coreIdx + i) { dp.virtualCoreTemperature } }
-                    val res = predictor.predictRestingTrajectory(
-                        profile = prof,
-                        radiusMeters = max(0.012, (surfIdx - coreIdx) * CarryoverPredictor.SENSOR_SPACING_METERS),
-                        alpha = effectiveAlpha,
-                        meatType = selectedMeat,
-                        restingEnvironment = restingEnv,
-                        surfaceMoisturePhi = surfacePhi,
-                        targetTempC = targetTempC
+                val chartApogee = ApogeeEngine(
+                    initialPreset = ApogeeEngine.RestingPreset.fromNameOrDefault(
+                        rawName = restingEnv.name,
+                        isWrapped = restingEnv.isInsulated
                     )
-                    merged.add(
-                        GlidePathSample(
-                            timestampMs = dp.timestamp.time,
-                            temperaturesC = DoubleArray(8) { i -> rawVals.getOrElse(i) { 0.0 } },
-                            coreIndex = coreIdx,
-                            surfaceIndex = surfIdx,
-                            coreTempC = dp.virtualCoreTemperature,
-                            surfaceTempC = dp.virtualSurfaceTemperature,
-                            effectiveAlpha = effectiveAlpha,
-                            predictedPeakCoreC = res.peakCoreTempC,
-                            suggestedPullTempC = res.pullTempC
+                )
+                val firstTsMs = loggedSnapshot.first().timestamp.time
+                val plotStride = max(1, loggedSnapshot.size / 110)
+
+                for (i in loggedSnapshot.indices) {
+                    val dp = loggedSnapshot[i]
+                    val rawVals = dp.temperatures.values
+                    val coreC = dp.virtualCoreTemperature
+                    val surfC = dp.virtualSurfaceTemperature
+                    val ambC = dp.virtualAmbientTemperature
+                    val t7C = rawVals.getOrElse(6) { surfC }
+                    val elapsedSec = ((dp.timestamp.time - firstTsMs) / 1000.0).coerceAtLeast(0.0)
+
+                    val pred = chartApogee.addSample(
+                        ApogeeEngine.TelemetrySample(
+                            timestampSec = elapsedSec,
+                            coreTempC = coreC,
+                            surfaceTempC = surfC,
+                            ambientTempC = ambC,
+                            t7TempC = t7C
                         )
                     )
-                    idx += step
+
+                    if (i % plotStride == 0 || i == loggedSnapshot.lastIndex) {
+                        val coreIdx = dp.virtualCoreSensor.ordinal.coerceIn(0, 6)
+                        val surfIdx = (dp.virtualSurfaceSensor.ordinal + 3).coerceIn(coreIdx + 1, 7)
+                        val peakC = max(coreC, pred.predictedPeakCoreC)
+                        val pullC = targetTempC - (peakC - coreC).coerceAtLeast(0.0)
+                        merged.add(
+                            GlidePathSample(
+                                timestampMs = dp.timestamp.time,
+                                temperaturesC = DoubleArray(8) { idx -> rawVals.getOrElse(idx) { 0.0 } },
+                                coreIndex = coreIdx,
+                                surfaceIndex = surfIdx,
+                                coreTempC = coreC,
+                                surfaceTempC = surfC,
+                                effectiveAlpha = effectiveAlpha,
+                                predictedPeakCoreC = peakC,
+                                suggestedPullTempC = pullC
+                            )
+                        )
+                    }
                 }
                 val lastLogTime = loggedSnapshot.last().timestamp.time
                 liveSamples.filter { it.timestampMs > lastLogTime }.forEach { merged.add(it) }

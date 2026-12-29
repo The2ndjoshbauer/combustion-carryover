@@ -37,6 +37,16 @@ object DemoCookCatalog {
 
     val scenarios: List<DemoCookScenario> = listOf(
         DemoCookScenario(
+            serialNumber = "DEMO_RIB_ROAST",
+            title = "9 lb Rib Roast (225°→500°F)",
+            subtitle = "Mid-cook insert • Wire Rack • 43m rest + sear • Peak 136°F",
+            assetFileName = "rib_roast_9lb_225f_500f.csv",
+            defaultMeatType = MeatType.BEEF,
+            defaultRestingEnv = RestingEnvironment.WIRE_RACK,
+            defaultTargetC = 57.78,  // 136°F
+            prePullJumpSec = 10860.0 // 181.0 min (-2m before Stage-1 pull)
+        ),
+        DemoCookScenario(
             serialNumber = "DEMO_PICANHA",
             title = "Picanha Roast (275°F Oven)",
             subtitle = "Long roast • Wire Rack • Peak 131°F (+10.7°F carryover)",
@@ -96,7 +106,7 @@ object DemoCsvParser {
     }
 
     fun loadFromAssets(assetManager: AssetManager, assetFileName: String): List<DemoCsvRow> {
-        val rows = ArrayList<DemoCsvRow>(1500)
+        val rows = ArrayList<DemoCsvRow>(2048)
         assetManager.open("demo_cooks/$assetFileName").use { stream ->
             BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
                 var colMap: Map<String, Int>? = null

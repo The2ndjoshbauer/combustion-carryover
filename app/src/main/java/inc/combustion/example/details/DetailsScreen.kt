@@ -14,6 +14,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FastForward
@@ -24,9 +26,15 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -42,6 +50,7 @@ data class DetailsScreenState(
     val serialNumber: String,
     val title: String,
     val isDemoMode: Boolean,
+    val isExportingCsv: MutableState<Boolean>,
     val demoIsPlaying: MutableState<Boolean>,
     val demoSpeedMultiplier: MutableState<Int>,
     val demoCurrentIndex: MutableState<Int>,
@@ -61,14 +70,12 @@ data class DetailsScreenState(
     val detailsCardIsExpanded: MutableState<Boolean>,
     val instantReadCardIsExpanded: MutableState<Boolean>,
     val temperaturesCardIsExpanded: MutableState<Boolean>,
-    val predictionsCardIsExpanded: MutableState<Boolean>,
     val onGetTargetTemperatureC: () -> Double,
     val onConnectClick: () -> Unit,
     val onSetProbeColorClick: (ProbeColor) -> Unit,
     val onSetProbeIDClick: (ProbeID) -> Unit,
     val onShareClick: () -> Unit,
-    val onSetRemovalPredictionClick: (Int) -> Unit,
-    val onCancelPredictionClick: () -> Unit
+    val onSetRemovalPredictionClick: (Int) -> Unit
 )
 
 @Composable
@@ -89,6 +96,7 @@ fun DetailsScreen(appState: AppState, serialNumber: String?) {
         serialNumber = viewModel.serialNumber,
         title = viewModel.demoScenario?.title ?: viewModel.serialNumber,
         isDemoMode = viewModel.isDemoMode,
+        isExportingCsv = viewModel.isExportingCsv,
         demoIsPlaying = viewModel.demoIsPlaying,
         demoSpeedMultiplier = viewModel.demoSpeedMultiplier,
         demoCurrentIndex = viewModel.demoCurrentIndex,
@@ -109,18 +117,17 @@ fun DetailsScreen(appState: AppState, serialNumber: String?) {
         detailsCardIsExpanded = appState.showDetails,
         instantReadCardIsExpanded = appState.showInstantRead,
         temperaturesCardIsExpanded = appState.showTemperatures,
-        predictionsCardIsExpanded = appState.showPrediction,
         onConnectClick = { viewModel.toggleConnection() },
         onSetProbeColorClick = { color -> viewModel.setProbeColor(color) },
         onSetProbeIDClick = { id -> viewModel.setProbeID(id) },
         onShareClick = {
-            val (fileName, fileData) = viewModel.getShareData()
-            appState.onShareTextData(fileName, fileData)
+            viewModel.exportShareDataAsync { fileName, fileData ->
+                appState.onShareTextData(fileName, fileData)
+            }
         },
         onSetRemovalPredictionClick = {
             viewModel.setRemovalPrediction(appState.fromPreferredTemperatureUnits(it.toDouble()))
-        },
-        onCancelPredictionClick = { viewModel.cancelPrediction() }
+        }
     )
 
     DetailsContent(appState = appState, screenState = screenState)
@@ -131,6 +138,137 @@ private fun formatMinSec(totalSec: Double): String {
     val m = secs / 60L
     val s = secs % 60L
     return String.format(Locale.US, "%02d:%02d", m, s)
+}
+
+@Composable
+private fun NumericTargetTempDialog(
+    initialValue: Int,
+    minValue: Int,
+    maxValue: Int,
+    unitsSymbol: String,
+    onConfirm: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val initialText = initialValue.coerceIn(minValue, maxValue).toString()
+    var textFieldValue by remember(initialText) {
+        mutableStateOf(
+            TextFieldValue(
+                text = initialText,
+                selection = TextRange(0, initialText.length)
+            )
+        )
+    }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        try {
+            focusRequester.requestFocus()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun trySubmit() {
+        val parsed = textFieldValue.text.trim().toIntOrNull()
+        when {
+            parsed == null -> errorMessage = "Enter a valid number"
+            parsed < minValue || parsed > maxValue -> errorMessage = "Must be between ${minValue}${unitsSymbol} and ${maxValue}${unitsSymbol}"
+            else -> {
+                errorMessage = null
+                onConfirm(parsed)
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        backgroundColor = Color(0xFF1D2228),
+        shape = RoundedCornerShape(14.dp),
+        title = {
+            Text(
+                text = "Set Target Temperature",
+                style = MaterialTheme.typography.h6,
+                fontWeight = FontWeight.Bold,
+                color = Color.White
+            )
+        },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "Type target doneness ($minValue$unitsSymbol – $maxValue$unitsSymbol)",
+                    style = MaterialTheme.typography.caption,
+                    color = Color(0xFFB0B8C1)
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = textFieldValue,
+                    onValueChange = { updated ->
+                        val digitsOnly = updated.text.filter { it.isDigit() }.take(3)
+                        textFieldValue = updated.copy(
+                            text = digitsOnly,
+                            selection = TextRange(digitsOnly.length.coerceAtMost(updated.selection.end))
+                        )
+                        errorMessage = null
+                    },
+                    singleLine = true,
+                    isError = errorMessage != null,
+                    label = { Text("Target ($unitsSymbol)") },
+                    trailingIcon = {
+                        Text(
+                            text = unitsSymbol,
+                            color = Combustion_Yellow,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(end = 12.dp)
+                        )
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = { trySubmit() }
+                    ),
+                    colors = TextFieldDefaults.outlinedTextFieldColors(
+                        textColor = Color.White,
+                        focusedBorderColor = Combustion_Yellow,
+                        unfocusedBorderColor = Color(0xFF454D57),
+                        focusedLabelColor = Combustion_Yellow,
+                        unfocusedLabelColor = Color(0xFF90A4AE),
+                        cursorColor = Combustion_Yellow,
+                        errorBorderColor = Combustion_Red
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
+                )
+                if (errorMessage != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = errorMessage!!,
+                        style = MaterialTheme.typography.caption,
+                        color = Combustion_Red
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { trySubmit() },
+                colors = ButtonDefaults.buttonColors(
+                    backgroundColor = Combustion_Red,
+                    contentColor = Color.White
+                ),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text("Set", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = Color(0xFFB0B8C1))
+            }
+        }
+    )
 }
 
 @Composable
@@ -286,7 +424,6 @@ private fun DemoReplayControlBar(screenState: DetailsScreenState) {
 fun DetailsContent(appState: AppState, screenState: DetailsScreenState) {
     var showProbeColorDialog by remember { mutableStateOf(false) }
     var showProbeIDDialog by remember { mutableStateOf(false) }
-    var showCancelPredictionDialog by remember { mutableStateOf(false) }
     var showEnterSetpointDialog by remember { mutableStateOf(false) }
 
     if (showProbeColorDialog) {
@@ -327,30 +464,18 @@ fun DetailsContent(appState: AppState, screenState: DetailsScreenState) {
         )
     }
 
-    if (showCancelPredictionDialog) {
-        ConfirmationDialog(
-            title = "Cancel Prediction?",
-            details = "Are you sure you want to cancel the current prediction?",
-            onYesClick = {
-                screenState.onCancelPredictionClick()
-                showCancelPredictionDialog = false
-            },
-            onDismiss = { showCancelPredictionDialog = false }
-        )
-    }
-
     if (showEnterSetpointDialog) {
-        TemperatureSelectionDialog(
-            title = "Target Temperature", buttonText = "Set",
-            onButtonClick = {
-                screenState.onSetRemovalPredictionClick(it)
-                showEnterSetpointDialog = false
-            },
-            onDismissRequest = { showEnterSetpointDialog = false },
-            unitsString = if (appState.units.value == AppState.Units.FAHRENHEIT) "Fahrenheit" else "Celsius",
+        val isF = appState.units.value == AppState.Units.FAHRENHEIT
+        NumericTargetTempDialog(
             initialValue = appState.toPreferredTemperatureUnits(screenState.onGetTargetTemperatureC()).roundToInt(),
             minValue = appState.toPreferredTemperatureUnits(DetailsViewModel.MINIMUM_PREDICTION_SETPOINT_CELSIUS).toInt(),
-            maxValue = appState.toPreferredTemperatureUnits(DetailsViewModel.MAXIMUM_PREDICTION_SETPOINT_CELSIUS).toInt()
+            maxValue = appState.toPreferredTemperatureUnits(DetailsViewModel.MAXIMUM_PREDICTION_SETPOINT_CELSIUS).toInt(),
+            unitsSymbol = if (isF) "°F" else "°C",
+            onConfirm = { value ->
+                screenState.onSetRemovalPredictionClick(value)
+                showEnterSetpointDialog = false
+            },
+            onDismiss = { showEnterSetpointDialog = false }
         )
     }
 
@@ -358,7 +483,7 @@ fun DetailsContent(appState: AppState, screenState: DetailsScreenState) {
         title = screenState.title,
         navigationIcon = { BackIconButton(onClick = { appState.navigateBack() }) },
         actionIcons = {
-            ShareIconButton(enable = true, onClick = { screenState.onShareClick() })
+            ShareIconButton(enable = !screenState.isExportingCsv.value, onClick = { screenState.onShareClick() })
             if (!screenState.isDemoMode) {
                 ConnectionStateButton(probeState = screenState.probeState, onClick = screenState.onConnectClick)
             }
@@ -380,6 +505,7 @@ fun DetailsContent(appState: AppState, screenState: DetailsScreenState) {
                         plotData = screenState.probeData,
                         recordCount = if (screenState.isDemoMode) screenState.demoCurrentIndex.value + 1 else screenState.probeData.size,
                         isDemoMode = screenState.isDemoMode,
+                        isExportingCsv = screenState.isExportingCsv.value,
                         onSetTargetTempClick = { showEnterSetpointDialog = true },
                         onExportCsvClick = { screenState.onShareClick() },
                         onMeatSelected = { type -> screenState.probeState.selectedMeatType.value = type }
@@ -387,7 +513,6 @@ fun DetailsContent(appState: AppState, screenState: DetailsScreenState) {
                 }
 
                 item { TemperaturesCard(probeState = screenState.probeState, cardIsExpanded = screenState.temperaturesCardIsExpanded) }
-                item { PredictionsCard(probeState = screenState.probeState, cardIsExpanded = screenState.predictionsCardIsExpanded, onSetPredictionClick = { showEnterSetpointDialog = true }, onCancelPredictionClick = { showCancelPredictionDialog = true }) }
                 item { InstantReadCard(probeState = screenState.probeState, cardIsExpanded = screenState.instantReadCardIsExpanded) }
                 item { PlotCard(plotData = screenState.probeData, probeState = screenState.probeState, cardIsExpanded = screenState.plotCardIsExpanded, plotDataStartTimestamp = screenState.probeDataStartTimestamp) }
                 item { MeasurementsCard(probeState = screenState.probeState, cardIsExpanded = screenState.measurementCardIsExpanded) }
