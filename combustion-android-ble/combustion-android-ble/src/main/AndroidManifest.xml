@@ -27,7 +27,7 @@
             android:name="inc.combustion.framework.service.CombustionService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="connectedDevice" />
         <service
             android:name=".ble.dfu.DfuService"
             android:enabled="true"

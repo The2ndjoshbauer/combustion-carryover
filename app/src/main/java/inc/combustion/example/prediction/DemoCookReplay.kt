@@ -37,6 +37,16 @@ object DemoCookCatalog {
 
     val scenarios: List<DemoCookScenario> = listOf(
         DemoCookScenario(
+            serialNumber = "DEMO_WHOLE_CHICKEN",
+            title = "Whole Roast Chicken (425°F)",
+            subtitle = "Ceramic dish + cabbage bed • Plate rest • Peak 152.1°F (+4.6°F)",
+            assetFileName = "whole_roast_chicken_425f.csv",
+            defaultMeatType = MeatType.POULTRY,
+            defaultRestingEnv = RestingEnvironment.CERAMIC_PLATE,
+            defaultTargetC = 70.56, // 159°F
+            prePullJumpSec = 4230.0 // 70.5 min (-2m before pull)
+        ),
+        DemoCookScenario(
             serialNumber = "DEMO_RIB_ROAST",
             title = "9 lb Rib Roast (225°→500°F)",
             subtitle = "Mid-cook insert • Wire Rack • 43m rest + sear • Peak 136°F",

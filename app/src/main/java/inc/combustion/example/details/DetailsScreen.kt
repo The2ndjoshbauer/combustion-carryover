@@ -51,6 +51,13 @@ data class DetailsScreenState(
     val title: String,
     val isDemoMode: Boolean,
     val isExportingCsv: MutableState<Boolean>,
+    val alarmMuted: MutableState<Boolean>,
+    val syncTargetToProbe: MutableState<Boolean>,
+    val onToggleAlarmMute: () -> Unit,
+    val onTestAlarmClick: () -> Unit,
+    val onStillCookingClick: () -> Unit,
+    val onPulledClick: () -> Unit,
+    val onNewCookClick: () -> Unit,
     val demoIsPlaying: MutableState<Boolean>,
     val demoSpeedMultiplier: MutableState<Int>,
     val demoCurrentIndex: MutableState<Int>,
@@ -75,7 +82,7 @@ data class DetailsScreenState(
     val onSetProbeColorClick: (ProbeColor) -> Unit,
     val onSetProbeIDClick: (ProbeID) -> Unit,
     val onShareClick: () -> Unit,
-    val onSetRemovalPredictionClick: (Int) -> Unit
+    val onSetRemovalPredictionClick: (Int, Boolean) -> Unit
 )
 
 @Composable
@@ -88,7 +95,8 @@ fun DetailsScreen(appState: AppState, serialNumber: String?) {
             deviceManager = DeviceManager.instance,
             serialNumber = serialNumber ?: "?",
             temperatureUnitsConversion = unitsConversion,
-            assetManager = context.applicationContext.assets
+            assetManager = context.applicationContext.assets,
+            appContext = context.applicationContext
         )
     )
 
@@ -97,6 +105,13 @@ fun DetailsScreen(appState: AppState, serialNumber: String?) {
         title = viewModel.demoScenario?.title ?: viewModel.serialNumber,
         isDemoMode = viewModel.isDemoMode,
         isExportingCsv = viewModel.isExportingCsv,
+        alarmMuted = viewModel.alarmMuted,
+        syncTargetToProbe = viewModel.syncTargetToProbe,
+        onToggleAlarmMute = { viewModel.toggleAlarmMute() },
+        onTestAlarmClick = { viewModel.testPullAlarm() },
+        onStillCookingClick = { viewModel.overrideStillCooking() },
+        onPulledClick = { viewModel.overridePulled() },
+        onNewCookClick = { viewModel.startNewCook() },
         demoIsPlaying = viewModel.demoIsPlaying,
         demoSpeedMultiplier = viewModel.demoSpeedMultiplier,
         demoCurrentIndex = viewModel.demoCurrentIndex,
@@ -125,8 +140,8 @@ fun DetailsScreen(appState: AppState, serialNumber: String?) {
                 appState.onShareTextData(fileName, fileData)
             }
         },
-        onSetRemovalPredictionClick = {
-            viewModel.setRemovalPrediction(appState.fromPreferredTemperatureUnits(it.toDouble()))
+        onSetRemovalPredictionClick = { tempVal, syncHw ->
+            viewModel.setRemovalPrediction(appState.fromPreferredTemperatureUnits(tempVal.toDouble()), syncHw)
         }
     )
 
@@ -146,9 +161,12 @@ private fun NumericTargetTempDialog(
     minValue: Int,
     maxValue: Int,
     unitsSymbol: String,
-    onConfirm: (Int) -> Unit,
+    showProbeSyncOption: Boolean,
+    initialSyncToProbe: Boolean,
+    onConfirm: (Int, Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var syncToProbe by remember(initialSyncToProbe) { mutableStateOf(initialSyncToProbe) }
     val initialText = initialValue.coerceIn(minValue, maxValue).toString()
     var textFieldValue by remember(initialText) {
         mutableStateOf(
@@ -175,7 +193,7 @@ private fun NumericTargetTempDialog(
             parsed < minValue || parsed > maxValue -> errorMessage = "Must be between ${minValue}${unitsSymbol} and ${maxValue}${unitsSymbol}"
             else -> {
                 errorMessage = null
-                onConfirm(parsed)
+                onConfirm(parsed, syncToProbe)
             }
         }
     }
@@ -248,6 +266,36 @@ private fun NumericTargetTempDialog(
                         style = MaterialTheme.typography.caption,
                         color = Combustion_Red
                     )
+                }
+                if (showProbeSyncOption) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Checkbox(
+                            checked = syncToProbe,
+                            onCheckedChange = { syncToProbe = it },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = Combustion_Yellow,
+                                uncheckedColor = Color(0xFF90A4AE),
+                                checkmarkColor = Color.Black
+                            )
+                        )
+                        Column {
+                            Text(
+                                text = "Sync target to probe hardware",
+                                style = MaterialTheme.typography.caption,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "Leave off if using a Combustion Display to avoid conflicting countdowns",
+                                fontSize = 10.sp,
+                                color = Color(0xFF90A4AE)
+                            )
+                        }
+                    }
                 }
             }
         },
@@ -471,8 +519,10 @@ fun DetailsContent(appState: AppState, screenState: DetailsScreenState) {
             minValue = appState.toPreferredTemperatureUnits(DetailsViewModel.MINIMUM_PREDICTION_SETPOINT_CELSIUS).toInt(),
             maxValue = appState.toPreferredTemperatureUnits(DetailsViewModel.MAXIMUM_PREDICTION_SETPOINT_CELSIUS).toInt(),
             unitsSymbol = if (isF) "°F" else "°C",
-            onConfirm = { value ->
-                screenState.onSetRemovalPredictionClick(value)
+            showProbeSyncOption = !screenState.isDemoMode,
+            initialSyncToProbe = screenState.syncTargetToProbe.value,
+            onConfirm = { value, syncHw ->
+                screenState.onSetRemovalPredictionClick(value, syncHw)
                 showEnterSetpointDialog = false
             },
             onDismiss = { showEnterSetpointDialog = false }
@@ -506,6 +556,12 @@ fun DetailsContent(appState: AppState, screenState: DetailsScreenState) {
                         recordCount = if (screenState.isDemoMode) screenState.demoCurrentIndex.value + 1 else screenState.probeData.size,
                         isDemoMode = screenState.isDemoMode,
                         isExportingCsv = screenState.isExportingCsv.value,
+                        alarmMuted = screenState.alarmMuted.value,
+                        onToggleAlarmMute = screenState.onToggleAlarmMute,
+                        onTestAlarmClick = screenState.onTestAlarmClick,
+                        onStillCookingClick = screenState.onStillCookingClick,
+                        onPulledClick = screenState.onPulledClick,
+                        onNewCookClick = screenState.onNewCookClick,
                         onSetTargetTempClick = { showEnterSetpointDialog = true },
                         onExportCsvClick = { screenState.onShareClick() },
                         onMeatSelected = { type -> screenState.probeState.selectedMeatType.value = type }

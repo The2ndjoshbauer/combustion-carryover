@@ -195,7 +195,7 @@ class ApogeeReplayTest {
         val post120Errors = mutableListOf<Double>()
         val post180Errors = mutableListOf<Double>()
 
-        println("=== APOGEE ENGINE v2.5.1 REPLAY REPORT (12 REAL COOK LOGS) ===")
+        println("=== APOGEE ENGINE v2.6.1 REPLAY REPORT (12 REAL COOK LOGS) ===")
         for (fixture in fixtures) {
             val eps = replayFixture(fixture)
             assertEquals("Unexpected episode count for ${fixture.label}", fixture.expectedEpisodes, eps.size)
@@ -260,12 +260,12 @@ class ApogeeReplayTest {
     fun versionTaggedCsvFilename_formatsApogeeBuildCleanly() {
         val dt = LocalDateTime.of(2026, 12, 10, 11, 30, 0)
         assertEquals(
-            "ProbeData_10016A88_v2.5.1-apogee_20261210113000.csv",
-            CsvExportNaming.buildRecommendedFileName("10016A88", "2.5.1-apogee", dt)
+            "ProbeData_10016A88_v2.6.1-apogee_20261210113000.csv",
+            CsvExportNaming.buildRecommendedFileName("10016A88", "2.6.1-apogee", dt)
         )
         assertEquals(
-            "ProbeData_DEMO_RIB_ROAST_v2.5.1-apogee_20261210113000.csv",
-            CsvExportNaming.buildRecommendedFileName("DEMO_RIB_ROAST", "v2.5.1-apogee", dt)
+            "ProbeData_DEMO_RIB_ROAST_v2.6.1-apogee_20261210113000.csv",
+            CsvExportNaming.buildRecommendedFileName("DEMO_RIB_ROAST", "v2.6.1-apogee", dt)
         )
     }
 
@@ -346,5 +346,167 @@ class ApogeeReplayTest {
         }
         assertTrue("At t=146m (Core 113.5F), carryover should be >= 7.5F (got $screenshotCarryF)", screenshotCarryF >= 7.5)
         assertTrue("At +22m into rest, Layer 3 must still predict > 3.0F remaining rise (got $rest22MinCarryF)", rest22MinCarryF > 3.0)
+    }
+
+    @Test
+    fun fsisPasteurizationTables_matchPublishedUsdaHoldTimes() {
+        fun fToC(f: Double) = (f - 32.0) * 5.0 / 9.0
+
+        // Poultry 7-log10 (5% fat chicken): must NOT credit below 136°F, and must match Appendix A
+        assertEquals(0.0, FsisPasteurization.log10RatePerSecond(fToC(135.0), FsisPasteurization.SafetyCategory.POULTRY), 1e-9)
+        val p140Min = FsisPasteurization.requiredHoldSeconds(fToC(140.0), FsisPasteurization.SafetyCategory.POULTRY)!! / 60.0
+        val p145Min = FsisPasteurization.requiredHoldSeconds(fToC(145.0), FsisPasteurization.SafetyCategory.POULTRY)!! / 60.0
+        val p155Sec = FsisPasteurization.requiredHoldSeconds(fToC(155.0), FsisPasteurization.SafetyCategory.POULTRY)!!
+        assertEquals(27.5, p140Min, 0.2)
+        assertEquals(9.2, p145Min, 0.2)
+        assertEquals(49.0, p155Sec, 1.0)
+
+        // Beef/Pork 6.5-log10: must NOT credit below 130°F, 140°F = 12 min, 145°F = 4 min
+        assertEquals(0.0, FsisPasteurization.log10RatePerSecond(fToC(129.0), FsisPasteurization.SafetyCategory.BEEF_PORK), 1e-9)
+        val b140Min = FsisPasteurization.requiredHoldSeconds(fToC(140.0), FsisPasteurization.SafetyCategory.BEEF_PORK)!! / 60.0
+        val b145Min = FsisPasteurization.requiredHoldSeconds(fToC(145.0), FsisPasteurization.SafetyCategory.BEEF_PORK)!! / 60.0
+        assertEquals(12.0, b140Min, 0.1)
+        assertEquals(4.0, b145Min, 0.1)
+    }
+
+    @Test
+    fun lidOpenWithSlowRecovery_resumesCookingWithoutPermanentRestLock() {
+        val rawSamples = loadSamples("picanha_275f_wire_rack.csv")
+        // Inject a 25-second lid open (-45°C / -81°F ambient drop) at t=40m followed by a slow 3-min cooker recovery
+        val t0 = 40.0 * 60.0
+        val perturbed = rawSamples.map { s ->
+            when {
+                s.timestampSec in t0..(t0 + 25.0) -> {
+                    val frac = (s.timestampSec - t0) / 25.0
+                    s.copy(ambientTempC = s.ambientTempC - 45.0 * frac, t7TempC = s.t7TempC - 3.0 * frac)
+                }
+                s.timestampSec > (t0 + 25.0) && s.timestampSec < (t0 + 205.0) -> {
+                    val frac = 1.0 - (s.timestampSec - (t0 + 25.0)) / 180.0
+                    s.copy(ambientTempC = s.ambientTempC - 45.0 * frac, t7TempC = s.t7TempC - 3.0 * frac)
+                }
+                else -> s
+            }
+        }
+
+        val engine = ApogeeEngine(initialPreset = ApogeeEngine.RestingPreset.WIRE_RACK)
+        var phaseAt55Min = ApogeeEngine.CookPhase.IDLE
+        var sawLidRecovery = false
+        for (s in perturbed) {
+            val pred = engine.addSample(s)
+            if (engine.lastEventWasLidRecovery) sawLidRecovery = true
+            if (abs(s.timestampSec - 55.0 * 60.0) <= 3.0) {
+                phaseAt55Min = pred.phase
+            }
+        }
+        assertTrue("Expected Apogee to detect lid-open recovery", sawLidRecovery)
+        assertEquals("At t=55m (15m after lid open), engine must be back in COOKING", ApogeeEngine.CookPhase.COOKING, phaseAt55Min)
+    }
+
+    @Test
+    fun manualOverrides_forceStillCookingAndForcePulled_workDeterministically() {
+        val samples = loadSamples("picanha_275f_wire_rack.csv")
+        val engine = ApogeeEngine(initialPreset = ApogeeEngine.RestingPreset.WIRE_RACK)
+        for (i in 0 until 400) {
+            engine.addSample(samples[i])
+        }
+        assertEquals(ApogeeEngine.CookPhase.COOKING, engine.phase)
+
+        val pullPred = engine.forcePulled()
+        assertNotNull(pullPred)
+        assertEquals(ApogeeEngine.CookPhase.RESTING, engine.phase)
+
+        val cookPred = engine.forceStillCooking()
+        assertNotNull(cookPred)
+        assertEquals(ApogeeEngine.CookPhase.COOKING, engine.phase)
+    }
+
+    @Test
+    fun persistedTheta_clearsAfterIdleBetweenCooks_preventsCarryoverLeak() {
+        val ribSamples = loadSamples("rib_roast_9lb_225f_500f.csv")
+        val engine = ApogeeEngine(initialPreset = ApogeeEngine.RestingPreset.WIRE_RACK)
+        for (s in ribSamples) {
+            engine.addSample(s)
+        }
+        val tLast = ribSamples.last().timestampSec
+
+        // Simulate pulling probe out of hot roast into room air, then into a fresh cold 55°F cut 1 minute later
+        for (k in 1..20) {
+            val ts = tLast + k * 5.0
+            val core = if (k < 4) 22.0 else 13.0 // 55°F cold cut
+            engine.addSample(ApogeeEngine.TelemetrySample(ts, core, core + 1.0, 22.0, 22.0))
+        }
+        assertEquals(ApogeeEngine.CookPhase.IDLE, engine.phase)
+
+        // Start a brand-new oven cook: it must NOT inherit the rib roast's ~22-minute theta!
+        val baseT = tLast + 20 * 5.0
+        var firstCookPred: ApogeeEngine.CarryoverPrediction? = null
+        for (k in 1..10) {
+            val pred = engine.addSample(
+                ApogeeEngine.TelemetrySample(baseT + k * 5.0, 14.0 + k * 0.05, 30.0, 120.0, 80.0)
+            )
+            if (pred.phase == ApogeeEngine.CookPhase.COOKING && firstCookPred == null) {
+                firstCookPred = pred
+            }
+        }
+        assertNotNull("New cook should enter COOKING", firstCookPred)
+        assertFalse("Fresh cook must NOT inherit previous rib roast theta", firstCookPred!!.isInheritedReverseSear)
+        assertTrue("Fresh cook theta should be reset (< 5m, got ${firstCookPred.thetaDeadMin})", firstCookPred.thetaDeadMin < 5.0)
+    }
+
+    @Test
+    fun lowTempSousVideCook_startsEngineBelow135F() {
+        val engine = ApogeeEngine(initialPreset = ApogeeEngine.RestingPreset.CERAMIC_PLATE)
+        for (k in 0..25) {
+            // 130°F (54.44°C) sous vide water bath warming a 45°F steak
+            val coreC = 7.2 + k * 0.15
+            engine.addSample(
+                ApogeeEngine.TelemetrySample(
+                    timestampSec = k * 5.0,
+                    coreTempC = coreC,
+                    surfaceTempC = coreC + 6.0,
+                    ambientTempC = 54.44,
+                    t7TempC = 54.0
+                )
+            )
+        }
+        assertEquals("130°F sous vide cook should enter COOKING phase", ApogeeEngine.CookPhase.COOKING, engine.phase)
+    }
+
+    @Test
+    fun replayWholeRoastChicken425F_appliesFourierCeilingAndTracksShortfall() {
+        val fixture = CookFixture(
+            resourceName = "whole_roast_chicken_425f.csv",
+            label = "Whole Chicken 425F",
+            preset = ApogeeEngine.RestingPreset.CERAMIC_PLATE,
+            expectedEpisodes = 1,
+            isStandardCook = false,
+            includeInPostPullMae = false
+        )
+        val eps = replayFixture(fixture)
+        assertEquals("Whole chicken should detect 1 clean cook/rest episode", 1, eps.size)
+        val ep = eps[0]
+
+        // Fourier ceiling (theta <= 0.135 * tau) must cap inflated pan/cabbage-bed dead time below 8.5 min
+        assertTrue(
+            "Fourier ceiling should cap whole chicken theta <= 8.5m (got ${ep.prior.thetaDeadMin}m)",
+            ep.prior.thetaDeadMin <= 8.5
+        )
+        // Layer 3 live rest tracker should converge within 2.0F of actual 152.1F peak by +6 min into rest
+        val samples = loadSamples(fixture.resourceName)
+        val engine = ApogeeEngine(initialPreset = ApogeeEngine.RestingPreset.CERAMIC_PLATE)
+        var peakAtPlus6MinF = 0.0
+        var poultryLog10 = 0.0
+        var prevTs = samples.first().timestampSec
+        for (s in samples) {
+            val dt = (s.timestampSec - prevTs).coerceAtLeast(0.0)
+            prevTs = s.timestampSec
+            poultryLog10 += FsisPasteurization.log10RatePerSecond(s.coreTempC, FsisPasteurization.SafetyCategory.POULTRY) * dt
+            val pred = engine.addSample(s)
+            if (abs(s.timestampSec - (4355.0 + 360.0)) <= 3.0) {
+                peakAtPlus6MinF = pred.predictedPeakCoreC * 9.0 / 5.0 + 32.0
+            }
+        }
+        assertTrue("By +6m into rest, Layer 3 should track shortfall near 152.1F (got $peakAtPlus6MinF)", abs(peakAtPlus6MinF - 152.1) <= 2.5)
+        assertTrue("Whole chicken easily achieves 7.0-log10 FSIS poultry pasteurization (got $poultryLog10)", poultryLog10 >= 7.0)
     }
 }

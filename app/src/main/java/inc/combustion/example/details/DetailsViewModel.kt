@@ -1,5 +1,6 @@
 package inc.combustion.example.details
 
+import android.content.Context
 import android.content.res.AssetManager
 import android.util.Log
 import androidx.compose.runtime.mutableStateListOf
@@ -37,7 +38,8 @@ class DetailsViewModel(
     val serialNumber: String,
     private val deviceManager: DeviceManager,
     temperatureUnitsConversion: (Double) -> Double,
-    private val assetManager: AssetManager? = null
+    private val assetManager: AssetManager? = null,
+    private val appContext: Context? = null
 ) : ViewModel() {
 
     private var collectJob: Job? = null
@@ -48,6 +50,18 @@ class DetailsViewModel(
     val probeData = mutableStateListOf<LoggedProbeDataPoint>()
     val probeDataStartTimestamp = mutableStateOf(Date())
     val isExportingCsv = mutableStateOf(false)
+    val alarmMuted = mutableStateOf(false)
+    val syncTargetToProbe = mutableStateOf(false)
+    private var lastBgNotifiedPhase: ApogeeEngine.CookPhase = ApogeeEngine.CookPhase.IDLE
+    private var lastFreshReadingMs: Long = 0L
+    private var restEnteredMs: Long = 0L
+    private var shortfallStreak: Int = 0
+    private var notifiedSoon10Target: Int? = null
+    private var notifiedSoon3Target: Int? = null
+    private var notifiedShortfall: Boolean = false
+    private var notifiedOverheat: Boolean = false
+    private var notifiedSignalLost: Boolean = false
+    private var watchdogJob: Job? = null
 
     // Hardware-free Demo Replay state
     val demoScenario: DemoCookScenario? = DemoCookCatalog.findBySerial(serialNumber)
@@ -72,14 +86,54 @@ class DetailsViewModel(
 
     init {
         if (isDemoMode) {
+            alarmMuted.value = true
             initDemoReplay()
         } else {
-            updateProbeState(null)
+            // Background signal-lost watchdog: warns if probe goes silent for 3+ minutes during an active cook
+            watchdogJob = viewModelScope.launch {
+                while (true) {
+                    delay(30_000L)
+                    val ctx = appContext ?: continue
+                    val activeCook = probeState.apogeePhaseState.value == ApogeeEngine.CookPhase.COOKING ||
+                        probeState.apogeePhaseState.value == ApogeeEngine.CookPhase.RESTING
+                    if (activeCook && !alarmMuted.value && lastFreshReadingMs > 0L) {
+                        val silentMs = System.currentTimeMillis() - lastFreshReadingMs
+                        if (silentMs >= 180_000L && !notifiedSignalLost) {
+                            notifiedSignalLost = true
+                            PullAlarmManager.postPullNotification(
+                                context = ctx,
+                                title = "Probe Signal Lost (3+ min)",
+                                body = "No reading from probe $serialNumber for 3 minutes. Pull alerts are paused until it reconnects.",
+                                alertKey = "SIGNAL_LOST_$serialNumber",
+                                isUrgent = true
+                            )
+                        }
+                    }
+                }
+            }
+            // Immediately hydrate ApogeeEngine from any probe logs already cached in DeviceManager
+            viewModelScope.launch {
+                val existingLogs = withContext(Dispatchers.Default) {
+                    deviceManager.exportLogsForDevice(serialNumber)?.takeIf { it.isNotEmpty() }
+                }
+                if (!existingLogs.isNullOrEmpty()) {
+                    probeDataStartTimestamp.value = deviceManager.logStartTimestampForDevice(serialNumber)
+                    probeData.clear()
+                    probeData.addAll(existingLogs)
+                    probeState.replayHistoricalLogs(existingLogs)
+                }
+                updateProbeState(null)
+            }
             viewModelScope.launch {
                 deviceManager.probeFlow(serialNumber)?.collect { it ->
                     val recordCount = deviceManager.recordsDownloaded(serialNumber)
 
+                    if (!it.statusNotificationsStale && it.coreTemperatureCelsius != null) {
+                        lastFreshReadingMs = System.currentTimeMillis()
+                        notifiedSignalLost = false
+                    }
                     updateProbeState(it)
+                    evaluateBackgroundPullNotifications()
 
                     if (it.connectionState == DeviceConnectionState.CONNECTED) {
                         pendingTargetTemperatureC?.let { pendingC ->
@@ -94,13 +148,25 @@ class DetailsViewModel(
 
                     if (it.uploadState is ProbeUploadState.ProbeUploadComplete) {
                         if (collectJob == null) {
-                            probeData.clear()
-                            probeDataStartTimestamp.value = deviceManager.logStartTimestampForDevice(serialNumber)
+                            val fullLogs = withContext(Dispatchers.Default) {
+                                deviceManager.exportLogsForDevice(serialNumber)
+                            }
+                            if (!fullLogs.isNullOrEmpty()) {
+                                probeDataStartTimestamp.value = deviceManager.logStartTimestampForDevice(serialNumber)
+                                probeData.clear()
+                                probeData.addAll(fullLogs)
+                                probeState.replayHistoricalLogs(fullLogs)
+                            } else {
+                                probeData.clear()
+                                probeDataStartTimestamp.value = deviceManager.logStartTimestampForDevice(serialNumber)
+                            }
 
                             val flow = deviceManager.createLogFlowForDevice(serialNumber)
                             collectJob = viewModelScope.launch {
                                 flow.collect { log ->
-                                    probeData.add(log)
+                                    if (probeData.isEmpty() || log.sequenceNumber > probeData.last().sequenceNumber) {
+                                        probeData.add(log)
+                                    }
                                 }
                             }
                         }
@@ -111,11 +177,14 @@ class DetailsViewModel(
                         }
 
                         if (recordCount > probeData.count()) {
-                            val logs = deviceManager.exportLogsForDevice(serialNumber)
+                            val logs = withContext(Dispatchers.Default) {
+                                deviceManager.exportLogsForDevice(serialNumber)
+                            }
                             if (!logs.isNullOrEmpty()) {
                                 probeDataStartTimestamp.value = deviceManager.logStartTimestampForDevice(serialNumber)
                                 probeData.clear()
                                 probeData.addAll(logs)
+                                probeState.replayHistoricalLogs(logs)
                             }
                         }
                     }
@@ -128,12 +197,19 @@ class DetailsViewModel(
         private val deviceManager: DeviceManager,
         private val serialNumber: String,
         private val temperatureUnitsConversion: (Double) -> Double,
-        private val assetManager: AssetManager? = null
+        private val assetManager: AssetManager? = null,
+        private val appContext: Context? = null
     ) : ViewModelProvider.Factory {
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             if (modelClass.isAssignableFrom(DetailsViewModel::class.java)) {
                 @Suppress("UNCHECKED_CAST")
-                return DetailsViewModel(serialNumber, deviceManager, temperatureUnitsConversion, assetManager) as T
+                return DetailsViewModel(
+                    serialNumber = serialNumber,
+                    deviceManager = deviceManager,
+                    temperatureUnitsConversion = temperatureUnitsConversion,
+                    assetManager = assetManager ?: appContext?.assets,
+                    appContext = appContext
+                ) as T
             }
             throw IllegalArgumentException("Unknown ViewModel class")
         }
@@ -668,9 +744,176 @@ class DetailsViewModel(
         return recommendedFileName to sb.toString()
     }
 
-    fun setRemovalPrediction(removalTemperatureC: Double) {
-        probeState.applyUserTargetTemperatureC(removalTemperatureC)
+    /**
+     * Fires high-priority Android alarm notifications directly from the ViewModel so pull alerts
+     * work reliably even when the phone is locked or the app is in the background.
+     */
+    private fun evaluateBackgroundPullNotifications() {
         if (isDemoMode) return
+        val ctx = appContext ?: return
+
+        // Always warn on probe overheating even if pull chime is muted
+        val warnMsg = probeState.probeWarningMessage.value
+        if (warnMsg != null && warnMsg.startsWith("OVERHEAT")) {
+            if (!notifiedOverheat) {
+                notifiedOverheat = true
+                PullAlarmManager.postPullNotification(
+                    context = ctx,
+                    title = "Probe Overheating!",
+                    body = warnMsg,
+                    alertKey = "OVERHEAT_$serialNumber",
+                    isUrgent = true
+                )
+            }
+        } else {
+            notifiedOverheat = false
+        }
+
+        if (alarmMuted.value) {
+            PullAlarmManager.cancelPullNotification(ctx)
+            return
+        }
+
+        val targetC = probeState.getEffectiveTargetTempC()
+        val targetDisplay = probeState.toDisplayTemperature(targetC).roundToInt()
+        val curPhase = probeState.apogeePhaseState.value
+        val etaSec = probeState.estimatedSecondsToPullState.value
+
+        if (curPhase == ApogeeEngine.CookPhase.RESTING && lastBgNotifiedPhase != ApogeeEngine.CookPhase.RESTING) {
+            restEnteredMs = System.currentTimeMillis()
+            shortfallStreak = 0
+            notifiedShortfall = false
+        } else if (curPhase == ApogeeEngine.CookPhase.COOKING) {
+            shortfallStreak = 0
+            notifiedShortfall = false
+        }
+
+        when {
+            probeState.isInPullZoneState.value -> {
+                PullAlarmManager.postPullNotification(
+                    context = ctx,
+                    title = "PULL NOW! (${probeState.coreTemperature.value}°)",
+                    body = "Probe $serialNumber reached pull zone — carryover will finish near ${targetDisplay}°.",
+                    alertKey = "PULL_NOW_$targetDisplay",
+                    isUrgent = true
+                )
+            }
+            curPhase == ApogeeEngine.CookPhase.COOKING &&
+                (probeState.isApproachingPullState.value || (etaSec != null && etaSec in 1L..180L)) &&
+                notifiedSoon3Target != targetDisplay -> {
+                notifiedSoon3Target = targetDisplay
+                notifiedSoon10Target = targetDisplay
+                PullAlarmManager.postPullNotification(
+                    context = ctx,
+                    title = "Pull in ~3 min (${probeState.coreTemperature.value}°)",
+                    body = "Get your resting setup ready — probe $serialNumber approaching pull for ${targetDisplay}° finish.",
+                    alertKey = "SOON_3_$targetDisplay",
+                    isUrgent = false
+                )
+            }
+            curPhase == ApogeeEngine.CookPhase.COOKING &&
+                etaSec != null && etaSec in 181L..600L &&
+                notifiedSoon10Target != targetDisplay -> {
+                notifiedSoon10Target = targetDisplay
+                PullAlarmManager.postPullNotification(
+                    context = ctx,
+                    title = "Pull in ~10 min (${probeState.coreTemperature.value}°)",
+                    body = "Probe $serialNumber is about 10 minutes from pull zone for ${targetDisplay}° finish.",
+                    alertKey = "SOON_10_$targetDisplay",
+                    isUrgent = false
+                )
+            }
+            curPhase == ApogeeEngine.CookPhase.RESTING -> {
+                val restElapsedMs = if (restEnteredMs > 0L) System.currentTimeMillis() - restEnteredMs else 0L
+                val peakC = probeState.rawPredictedRestingPeakC.value
+                // After 3 min of live rest tracking, warn if carryover will miss target by >= 2.5°F (1.4°C)
+                if (restElapsedMs >= 180_000L && peakC > 25.0 && (targetC - peakC) >= 1.4 && !probeState.isLidOpenPausedState.value) {
+                    shortfallStreak++
+                    if (shortfallStreak >= 3 && !notifiedShortfall) {
+                        notifiedShortfall = true
+                        PullAlarmManager.postPullNotification(
+                            context = ctx,
+                            title = "Peak Will Fall Short (~${probeState.predictedRestingPeakTemp.value}° vs ${targetDisplay}°)",
+                            body = "Carryover is slowing below your ${targetDisplay}° target. Return to heat now if you want a higher finish.",
+                            alertKey = "SHORTFALL_$targetDisplay",
+                            isUrgent = true
+                        )
+                    }
+                } else {
+                    shortfallStreak = 0
+                }
+            }
+            curPhase == ApogeeEngine.CookPhase.PEAKED && lastBgNotifiedPhase != ApogeeEngine.CookPhase.PEAKED -> {
+                PullAlarmManager.postPullNotification(
+                    context = ctx,
+                    title = "Rest Complete — Peak ${probeState.predictedRestingPeakTemp.value}°",
+                    body = "Probe $serialNumber has peaked and is ready to slice.",
+                    alertKey = "PEAKED_${probeState.predictedRestingPeakTemp.value}",
+                    isUrgent = false
+                )
+            }
+            !probeState.isInPullZoneState.value && !probeState.isApproachingPullState.value -> {
+                if (curPhase == ApogeeEngine.CookPhase.COOKING && (etaSec == null || etaSec > 660L)) {
+                    PullAlarmManager.cancelPullNotification(ctx)
+                }
+            }
+        }
+        lastBgNotifiedPhase = curPhase
+    }
+
+    fun toggleAlarmMute() {
+        alarmMuted.value = !alarmMuted.value
+        if (alarmMuted.value) {
+            appContext?.let { PullAlarmManager.cancelPullNotification(it) }
+        }
+    }
+
+    fun testPullAlarm() {
+        val ctx = appContext ?: return
+        PullAlarmManager.triggerPullChime(ctx, viewModelScope, force = true)
+    }
+
+    fun startNewCook() {
+        alarmMuted.value = isDemoMode
+        lastBgNotifiedPhase = ApogeeEngine.CookPhase.IDLE
+        notifiedSoon10Target = null
+        notifiedSoon3Target = null
+        notifiedShortfall = false
+        notifiedOverheat = false
+        notifiedSignalLost = false
+        shortfallStreak = 0
+        appContext?.let { PullAlarmManager.cancelPullNotification(it) }
+        PullAlarmManager.resetCooldown()
+        if (isDemoMode) {
+            restartDemo()
+        } else {
+            probeState.startNewCook(preserveUserTarget = true)
+        }
+    }
+
+    fun overrideStillCooking() {
+        probeState.overrideStillCooking()
+        evaluateBackgroundPullNotifications()
+    }
+
+    fun overridePulled() {
+        probeState.overridePulled()
+        appContext?.let { PullAlarmManager.cancelPullNotification(it) }
+        evaluateBackgroundPullNotifications()
+    }
+
+    fun setRemovalPrediction(removalTemperatureC: Double, syncToHardware: Boolean = syncTargetToProbe.value) {
+        syncTargetToProbe.value = syncToHardware
+        probeState.applyUserTargetTemperatureC(removalTemperatureC)
+        if (!isDemoMode) {
+            alarmMuted.value = false
+            notifiedSoon10Target = null
+            notifiedSoon3Target = null
+            notifiedShortfall = false
+            shortfallStreak = 0
+            PullAlarmManager.resetCooldown()
+        }
+        if (isDemoMode || !syncToHardware) return
 
         when (probeState.connectionState.value) {
             ProbeState.ConnectionState.CONNECTED -> {

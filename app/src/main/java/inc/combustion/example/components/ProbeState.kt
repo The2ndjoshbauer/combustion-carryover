@@ -10,6 +10,7 @@ import inc.combustion.example.MeatType
 import inc.combustion.example.RestingEnvironment
 import inc.combustion.example.prediction.ApogeeEngine
 import inc.combustion.example.prediction.DemoCsvRow
+import inc.combustion.example.prediction.FsisPasteurization
 import inc.combustion.framework.service.*
 import java.util.Locale
 import kotlin.math.PI
@@ -38,16 +39,33 @@ object ThermalDoseIntegrator {
     private const val COLLAGEN_REF_TEMP_K = 353.15
     private const val COLLAGEN_REF_RATE_PER_SEC = 1.15e-4
 
+    fun safetyCategoryFor(meatType: MeatType): FsisPasteurization.SafetyCategory =
+        FsisPasteurization.SafetyCategory.fromMeatName(meatType.name)
+
     fun salmonellaLog10RatePerSecond(
         tempC: Double,
         meatType: MeatType,
         slowComeUpAdapted: Boolean = false
     ): Double {
-        if (tempC < 52.0) return 0.0
-        val baseD54_4Min = meatType.refD54_4Minutes
-        val effectiveDRefSeconds = (if (slowComeUpAdapted) baseD54_4Min * 1.8 else baseD54_4Min) * 60.0
-        val exponent = (tempC - 54.44) / meatType.zValueC
-        return (10.0.pow(exponent)) / effectiveDRefSeconds
+        return FsisPasteurization.log10RatePerSecond(
+            tempC = tempC,
+            category = safetyCategoryFor(meatType),
+            slowComeUpAdapted = slowComeUpAdapted
+        )
+    }
+
+    fun remainingHoldSecondsAtTemp(
+        tempC: Double,
+        currentLog10: Double,
+        meatType: MeatType,
+        slowComeUpAdapted: Boolean = false
+    ): Double? {
+        return FsisPasteurization.remainingHoldSeconds(
+            tempC = tempC,
+            currentLog10 = currentLog10,
+            category = safetyCategoryFor(meatType),
+            slowComeUpAdapted = slowComeUpAdapted
+        )
     }
 
     fun integrateTrajectorySalmonellaLog10(
@@ -118,6 +136,13 @@ data class ProbeState(
     val apogeePhaseState: MutableState<ApogeeEngine.CookPhase> = mutableStateOf(ApogeeEngine.CookPhase.IDLE),
     val apogeeCoreRateCPerMinState: MutableState<Double> = mutableStateOf(0.0),
     val apogeeThetaMinState: MutableState<Double> = mutableStateOf(0.0),
+    val isLidOpenPausedState: MutableState<Boolean> = mutableStateOf(false),
+    val rawSuggestedPullTempC: MutableState<Double> = mutableStateOf(0.0),
+    val isInPullZoneState: MutableState<Boolean> = mutableStateOf(false),
+    val isApproachingPullState: MutableState<Boolean> = mutableStateOf(false),
+    val estimatedSecondsToPullState: MutableState<Long?> = mutableStateOf(null),
+    val hasUserTargetSet: MutableState<Boolean> = mutableStateOf(false),
+    val probeWarningMessage: MutableState<String?> = mutableStateOf(null),
     val isOrthogonalHeatingState: MutableState<Boolean> = mutableStateOf(false),
     val isRestingModeState: MutableState<Boolean> = mutableStateOf(false),
     val estimatedHalfThicknessMetersState: MutableState<Double> = mutableStateOf(0.015),
@@ -174,6 +199,10 @@ data class ProbeState(
     private var apogeeStartTimestampMs: Long = 0L
     private var lastApogeeSampleTimestampMs: Long = 0L
     private var latestApogeePrediction: ApogeeEngine.CarryoverPrediction? = null
+    private var activeSessionId: UInt? = null
+    private var lastReplayedSessionId: UInt? = null
+    private var lastReplayedMaxSeq: UInt? = null
+    private var lastReplayedLogCount: Int = 0
 
     // Legacy Crank-Nicolson predictor retained for auxiliary diffusivity/moisture metrics and early warm-up fallback
     private val predictor = CarryoverPredictor()
@@ -235,6 +264,7 @@ data class ProbeState(
             DeviceManager.MAXIMUM_PREDICTION_SETPOINT_CELSIUS
         )
         userTargetTemperatureC = clampedC
+        hasUserTargetSet.value = true
         activeSetPointC = clampedC
         rawSetPointTemperatureC.value = clampedC
         setPointTemperature.value = convertTemperature(clampedC).roundToInt().toString()
@@ -246,6 +276,7 @@ data class ProbeState(
 
     fun clearUserTargetTemperature() {
         userTargetTemperatureC = null
+        hasUserTargetSet.value = false
         activeSetPointC = null
         setPointTemperature.value = ""
         predictionMode.value = ProbePredictionMode.NONE.toString()
@@ -255,6 +286,214 @@ data class ProbeState(
     /**
      * Resets all dynamic session state cleanly for a Demo Replay Cook seek or restart.
      */
+    /**
+     * Resets Apogee prediction history, persisted thermal lag, and USDA FSIS pasteurization dose
+     * for a fresh cook (triggered automatically on a new probe sessionID or via the "New Cook" button).
+     */
+    fun startNewCook(preserveUserTarget: Boolean = true) {
+        apogeeEngine.reset()
+        apogeeStartTimestampMs = 0L
+        lastApogeeSampleTimestampMs = 0L
+        latestApogeePrediction = null
+        apogeePhaseState.value = ApogeeEngine.CookPhase.IDLE
+        apogeeCoreRateCPerMinState.value = 0.0
+        apogeeThetaMinState.value = 0.0
+        isLidOpenPausedState.value = false
+        isInPullZoneState.value = false
+        isApproachingPullState.value = false
+        probeWarningMessage.value = null
+
+        livePasteurizationLog10.value = 0.0
+        projectedRestPasteurizationLog10.value = 0.0
+        comeUpDurationMinutes.value = 0.0
+        slowComeUpPenaltyActive.value = false
+        collagenConversionPct.value = 0.0
+        intactCollagenFraction = 1.0
+        isRestingModeState.value = false
+        isOrthogonalHeatingState.value = false
+        solverModeLabel.value = "APOGEE IDLE"
+        lastFlipOrLidEvent.value = "New Cook"
+
+        filterInitialized = false
+        previousRawMeasTempsC = null
+        previousFilteredTempsC = null
+        previousRawCoreC = null
+        previousRawAmbC = null
+        previousRawSurfC = null
+        lastUpdateTimestampMs = 0L
+        lastHistorySampleTimestampMs = 0L
+        coreSlopeWindow.clear()
+        restDecaySamples.clear()
+        glidePathHistory.clear()
+        lastReplayedLogCount = 0
+        lastReplayedMaxSeq = null
+
+        if (!preserveUserTarget) {
+            userTargetTemperatureC = null
+            hasUserTargetSet.value = false
+            activeSetPointC = null
+            setPointTemperature.value = ""
+        }
+        recalculateCarryover()
+    }
+
+    /**
+     * Manual override: user confirms the cut is still cooking (overrides false lid-open RESTING).
+     */
+    fun overrideStillCooking() {
+        val pred = apogeeEngine.forceStillCooking(suppressPullSeconds = 90.0) ?: return
+        latestApogeePrediction = pred
+        apogeePhaseState.value = pred.phase
+        apogeeCoreRateCPerMinState.value = pred.coreRateCPerMin
+        apogeeThetaMinState.value = pred.thetaDeadMin
+        isLidOpenPausedState.value = pred.isLidOpenPaused
+        isRestingModeState.value = false
+        isLidOpenPausedState.value = false
+        lastFlipOrLidEvent.value = "Still Cooking (Override)"
+        recalculateCarryover()
+    }
+
+    /**
+     * Manual override: user confirms the cut was pulled from heat (starts live MAP rest tracking).
+     */
+    fun overridePulled() {
+        val pred = apogeeEngine.forcePulled(suppressReentrySeconds = 60.0) ?: return
+        latestApogeePrediction = pred
+        apogeePhaseState.value = pred.phase
+        apogeeCoreRateCPerMinState.value = pred.coreRateCPerMin
+        apogeeThetaMinState.value = pred.thetaDeadMin
+        isLidOpenPausedState.value = pred.isLidOpenPaused
+        isRestingModeState.value = true
+        isLidOpenPausedState.value = false
+        lastFlipOrLidEvent.value = "Pulled (Manual)"
+        recalculateCarryover()
+    }
+
+    /**
+     * Replays downloaded onboard probe flash logs through ApogeeEngine and FSIS pasteurization
+     * using the probe's exact recorded timestamps so leaving or restarting the app never erases
+     * wavefront dead-time history or food safety progress.
+     */
+    fun replayHistoricalLogs(logs: List<LoggedProbeDataPoint>) {
+        if (logs.isEmpty()) return
+        val latestSession = logs.last().sessionId
+        val latestSeq = logs.last().sequenceNumber
+        if (latestSession == lastReplayedSessionId &&
+            latestSeq == lastReplayedMaxSeq &&
+            logs.size == lastReplayedLogCount &&
+            apogeeEngine.sampleCount() >= logs.size
+        ) {
+            return
+        }
+
+        val currentSessionLogs = logs.filter { it.sessionId == latestSession }
+        if (currentSessionLogs.isEmpty()) return
+
+        activeSessionId = latestSession
+        lastReplayedSessionId = latestSession
+        lastReplayedMaxSeq = latestSeq
+        lastReplayedLogCount = logs.size
+
+        apogeeEngine.reset()
+        apogeeEngine.restingPreset = ApogeeEngine.RestingPreset.fromNameOrDefault(
+            rawName = selectedRestingEnvironment.value.name,
+            isWrapped = isWrapped.value
+        )
+
+        val meat = selectedMeatType.value
+        val firstTsMs = currentSessionLogs.first().timestamp.time
+        apogeeStartTimestampMs = firstTsMs
+
+        var runningLiveLog10 = 0.0
+        var runningComeUpMin = 0.0
+        var runningIntactCollagen = 1.0
+        var prevTsMs = firstTsMs
+        var lastHistMs = 0L
+        var lastPred: ApogeeEngine.CarryoverPrediction? = null
+        val rebuiltHistory = ArrayList<GlidePathSample>(minOf(currentSessionLogs.size, MAX_GLIDE_PATH_POINTS))
+        val targetC = getEffectiveTargetTempC()
+
+        for (i in currentSessionLogs.indices) {
+            val dp = currentSessionLogs[i]
+            val tsMs = dp.timestamp.time
+            val elapsedSec = ((tsMs - firstTsMs) / 1000.0).coerceAtLeast(0.0)
+            val dtSec = if (i == 0) 0.0 else ((tsMs - prevTsMs) / 1000.0).coerceIn(0.0, 60.0)
+            prevTsMs = tsMs
+
+            val rawVals = dp.temperatures.values
+            val coreC = dp.virtualCoreTemperature
+            val surfC = dp.virtualSurfaceTemperature
+            val ambC = dp.virtualAmbientTemperature
+            val t7C = rawVals.getOrElse(6) { surfC }
+
+            val pred = apogeeEngine.addSample(
+                ApogeeEngine.TelemetrySample(
+                    timestampSec = elapsedSec,
+                    coreTempC = coreC,
+                    surfaceTempC = surfC,
+                    ambientTempC = ambC,
+                    t7TempC = t7C
+                )
+            )
+            lastPred = pred
+
+            if (dtSec > 0.0) {
+                if (coreC in 10.0..54.44) runningComeUpMin += dtSec / 60.0
+                val slowPenalty = runningComeUpMin > 120.0
+                runningLiveLog10 = (runningLiveLog10 +
+                    ThermalDoseIntegrator.salmonellaLog10RatePerSecond(coreC, meat, slowPenalty) * dtSec).coerceAtMost(15.0)
+                val kColl = ThermalDoseIntegrator.collagenHydrolysisRatePerSecond(0.6 * coreC + 0.4 * surfC)
+                if (kColl > 0.0) runningIntactCollagen *= exp(-kColl * dtSec)
+            }
+
+            if (coreC > 0.0 && (lastHistMs == 0L || (tsMs - lastHistMs) >= 14_500L || i == currentSessionLogs.lastIndex)) {
+                lastHistMs = tsMs
+                val coreIdx = dp.virtualCoreSensor.ordinal.coerceIn(0, 6)
+                val surfIdx = (dp.virtualSurfaceSensor.ordinal + 3).coerceIn(coreIdx + 1, 7)
+                val peakC = max(coreC, pred.predictedPeakCoreC)
+                val pullC = targetC - (peakC - coreC).coerceAtLeast(0.0)
+                if (rebuiltHistory.size >= MAX_GLIDE_PATH_POINTS) rebuiltHistory.removeAt(0)
+                rebuiltHistory.add(
+                    GlidePathSample(
+                        timestampMs = tsMs,
+                        temperaturesC = DoubleArray(8) { idx -> rawVals.getOrElse(idx) { 0.0 } },
+                        coreIndex = coreIdx,
+                        surfaceIndex = surfIdx,
+                        coreTempC = coreC,
+                        surfaceTempC = surfC,
+                        effectiveAlpha = effectiveDiffusivityState.value,
+                        predictedPeakCoreC = peakC,
+                        suggestedPullTempC = pullC
+                    )
+                )
+            }
+        }
+
+        lastApogeeSampleTimestampMs = currentSessionLogs.last().timestamp.time
+        lastUpdateTimestampMs = lastApogeeSampleTimestampMs
+        lastHistorySampleTimestampMs = lastHistMs
+        latestApogeePrediction = lastPred
+        livePasteurizationLog10.value = runningLiveLog10
+        comeUpDurationMinutes.value = runningComeUpMin
+        slowComeUpPenaltyActive.value = runningComeUpMin > 120.0
+        intactCollagenFraction = runningIntactCollagen
+        collagenConversionPct.value = ((1.0 - runningIntactCollagen) * 100.0).coerceIn(0.0, 100.0)
+
+        glidePathHistory.clear()
+        glidePathHistory.addAll(rebuiltHistory)
+
+        lastPred?.let { pred ->
+            apogeePhaseState.value = pred.phase
+            apogeeCoreRateCPerMinState.value = pred.coreRateCPerMin
+            apogeeThetaMinState.value = pred.thetaDeadMin
+            isLidOpenPausedState.value = pred.isLidOpenPaused
+            isRestingModeState.value = (pred.phase == ApogeeEngine.CookPhase.RESTING || pred.phase == ApogeeEngine.CookPhase.PEAKED)
+        }
+
+        hasValidTemps = true
+        recalculateCarryover()
+    }
+
     fun resetForSimulation(
         meatType: MeatType,
         restingEnvironment: RestingEnvironment,
@@ -305,7 +544,7 @@ data class ProbeState(
         batteryStatus.value = "Demo"
         samplePeriod.value = "5000 ms"
         macAddress.value = "DEMO:APOGEE:V2.5"
-        firmwareVersion.value = "v2.5.1-apogee"
+        firmwareVersion.value = "v2.6.1-apogee"
         hardwareRevision.value = "Simulated CPT"
         uploadStatus.value = "Replay"
         predictionIsStale.value = false
@@ -326,7 +565,7 @@ data class ProbeState(
     ) {
         val simNowMs = originMs + (row.timestampSec * 1000.0).toLong()
         val dtSec = if (lastUpdateTimestampMs > 0L) {
-            ((simNowMs - lastUpdateTimestampMs) / 1000.0).coerceIn(0.5, 30.0)
+            ((simNowMs - lastUpdateTimestampMs) / 1000.0).coerceIn(0.0, 30.0)
         } else {
             5.0
         }
@@ -428,6 +667,7 @@ data class ProbeState(
         apogeePhaseState.value = pred.phase
         apogeeCoreRateCPerMinState.value = pred.coreRateCPerMin
         apogeeThetaMinState.value = pred.thetaDeadMin
+        isLidOpenPausedState.value = pred.isLidOpenPaused
         dCoreEmaCPerS = pred.coreRateCPerMin / 60.0
         coreHeatingRateCPerSState.value = dCoreEmaCPerS
 
@@ -514,6 +754,13 @@ data class ProbeState(
     }
 
     fun updateProbeState(state: Probe, downloads: Int) {
+        val incomingSessionId = state.sessionInfo?.sessionID
+        if (incomingSessionId != null && activeSessionId != null && incomingSessionId != activeSessionId) {
+            activeSessionId = incomingSessionId
+            startNewCook(preserveUserTarget = false)
+        } else if (incomingSessionId != null && activeSessionId == null) {
+            activeSessionId = incomingSessionId
+        }
         macAddress.value = state.mac
         firmwareVersion.value = state.fwVersion?.toString() ?: ""
         hardwareRevision.value = state.hwRevision
@@ -525,6 +772,15 @@ data class ProbeState(
         id.value = state.id.toString()
         isUploading.value = (state.uploadState is ProbeUploadState.ProbeUploadInProgress)
         predictionIsStale.value = state.statusNotificationsStale
+        val rawT = state.temperaturesCelsius?.values
+        val maxLowerShaftC = if (rawT != null && rawT.size >= 4) maxOf(rawT[0], rawT[1], rawT[2], rawT[3]) else 0.0
+        val maxHandleC = if (rawT != null && rawT.size >= 8) rawT[7] else 0.0
+        probeWarningMessage.value = when {
+            maxLowerShaftC >= 98.9 -> "OVERHEAT WARNING: Lower probe shaft near 220°F limit — push deeper or remove!"
+            maxHandleC >= 285.0 -> "OVERHEAT WARNING: Handle approaching 575°F ambient limit!"
+            state.statusNotificationsStale && state.connectionState == DeviceConnectionState.CONNECTED -> "STALE DATA: Probe signal interrupted — temps may be delayed"
+            else -> null
+        }
 
         samplePeriod.value = if (state.sessionInfo != null) String.format(Locale.US, "%d ms", state.sessionInfo?.let { it.samplePeriod.toLong() }) else ""
         batteryStatus.value = when (state.batteryStatus) { ProbeBatteryStatus.LOW_BATTERY -> "Low"; ProbeBatteryStatus.OK -> "Good" }
@@ -545,9 +801,9 @@ data class ProbeState(
         if (state.temperaturesCelsius != null) {
             val rawTemps = state.temperaturesCelsius!!.values
             val dtSec = if (lastUpdateTimestampMs > 0L) {
-                ((nowMs - lastUpdateTimestampMs) / 1000.0).coerceIn(0.5, 30.0)
+                ((nowMs - lastUpdateTimestampMs) / 1000.0).coerceIn(0.0, 30.0)
             } else {
-                5.0
+                0.0
             }
             val snapshotPrev = if (filterInitialized) DoubleArray(8) { temperaturesCelsius[it] } else null
             val rawPrev = previousRawMeasTempsC
@@ -583,6 +839,7 @@ data class ProbeState(
                 apogeePhaseState.value = pred.phase
                 apogeeCoreRateCPerMinState.value = pred.coreRateCPerMin
                 apogeeThetaMinState.value = pred.thetaDeadMin
+                isLidOpenPausedState.value = pred.isLidOpenPaused
             }
 
             val stemBiasC = if (ambC - surfC > 75.0) {
@@ -910,10 +1167,11 @@ data class ProbeState(
             rawSetPointTemperatureC.value
         } else {
             when (selectedMeatType.value) {
-                MeatType.POULTRY -> 68.3
-                MeatType.FISH -> 57.0
-                MeatType.MARBLED_BEEF -> 94.0
-                else -> 57.2
+                MeatType.POULTRY -> 68.33  // 155°F (FSIS 7-log in 49s)
+                MeatType.PORK -> 62.78     // 145°F (USDA whole-muscle minimum)
+                MeatType.FISH -> 57.22     // 135°F
+                MeatType.MARBLED_BEEF -> 94.44 // 202°F (brisket/pork butt)
+                else -> 57.22              // 135°F (medium-rare beef)
             }
         }
     }
@@ -1180,9 +1438,31 @@ data class ProbeState(
             }
         }
 
+        rawSuggestedPullTempC.value = result.pullTempC
         suggestedPullTemp.value = String.format(Locale.US, "%.1f", convertTemperature(result.pullTempC))
         rawPredictedRestingPeakC.value = result.peakCoreTempC
         predictedRestingPeakTemp.value = String.format(Locale.US, "%.1f", convertTemperature(result.peakCoreTempC))
+
+        // Unit-invariant Celsius pull-zone detection (0.28°C ≈ 0.5°F pull margin, 1.67°C ≈ 3.0°F approaching)
+        val restingNow = isRestingModeState.value ||
+            apogeePhaseState.value == ApogeeEngine.CookPhase.RESTING ||
+            apogeePhaseState.value == ApogeeEngine.CookPhase.PEAKED
+        val inPullNow = !restingNow &&
+            coreC > 25.0 &&
+            (result.peakCoreTempC >= target - 0.28 || coreC >= result.pullTempC - 0.28)
+        val approachingNow = !restingNow && !inPullNow &&
+            coreC > 25.0 &&
+            (coreC >= result.pullTempC - 1.67)
+        isInPullZoneState.value = inPullNow
+        isApproachingPullState.value = approachingNow
+        val rateCPerMin = apogeeCoreRateCPerMinState.value
+        val remToPullC = result.pullTempC - coreC
+        estimatedSecondsToPullState.value = when {
+            restingNow || coreC <= 25.0 -> null
+            inPullNow || remToPullC <= 0.0 -> 0L
+            rateCPerMin > 0.04 -> ((remToPullC / rateCPerMin) * 60.0).roundToInt().toLong().coerceIn(1L, 43_200L)
+            else -> null
+        }
 
         val tPeakSec = result.timeToPeakSeconds.roundToInt().coerceAtLeast(0)
         val tPeakMin = result.timeToPeakSeconds / 60.0

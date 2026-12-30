@@ -16,6 +16,9 @@ import androidx.compose.material.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,7 +46,9 @@ import inc.combustion.example.R
 import inc.combustion.example.RestingEnvironment
 import inc.combustion.example.components.GlidePathSample
 import inc.combustion.example.components.ProbeState
+import inc.combustion.example.components.ThermalDoseIntegrator
 import inc.combustion.example.prediction.ApogeeEngine
+import inc.combustion.example.prediction.FsisPasteurization
 import inc.combustion.example.prediction.PhysicsPredictor
 import inc.combustion.example.theme.Combustion_Red
 import inc.combustion.example.theme.Combustion_Yellow
@@ -71,6 +76,12 @@ fun CookingDashboard(
     recordCount: Int = 0,
     isDemoMode: Boolean = false,
     isExportingCsv: Boolean = false,
+    alarmMuted: Boolean = false,
+    onToggleAlarmMute: () -> Unit = {},
+    onTestAlarmClick: () -> Unit = {},
+    onStillCookingClick: () -> Unit = {},
+    onPulledClick: () -> Unit = {},
+    onNewCookClick: () -> Unit = {},
     onSetTargetTempClick: () -> Unit = {},
     onExportCsvClick: () -> Unit = {},
     onMeatSelected: (MeatType) -> Unit
@@ -180,7 +191,37 @@ fun CookingDashboard(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // High-Visibility Action Banner + Audible Pull Alarm
+            // Overheat / Stale-Data Safety Strip
+            probeState.probeWarningMessage.value?.let { warning ->
+                Surface(
+                    color = Color(0xFF4A1515),
+                    border = BorderStroke(1.dp, Combustion_Red),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Warning,
+                            contentDescription = "Probe Warning",
+                            tint = Combustion_Yellow,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = warning,
+                            style = MaterialTheme.typography.caption,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+
+            // High-Visibility Action Banner + Audible Pull Alarm (Separated Mute & Test Controls)
             PullStatusBanner(
                 probeState = probeState,
                 temperaturesCelsius = probeState.temperaturesCelsius.toList(),
@@ -191,7 +232,6 @@ fun CookingDashboard(
                 targetTempC = effectiveTargetC,
                 displayTargetTemp = displayTargetTemp,
                 zoneDisplay = zoneDisplay,
-                suggestedPullCenterDisplay = suggestedPullCenterDisplay,
                 meatType = v5Material,
                 restingEnvironment = probeState.selectedRestingEnvironment.value,
                 surfaceMoisturePhi = probeState.surfaceMoisturePhiState.value,
@@ -200,8 +240,72 @@ fun CookingDashboard(
                 orthogonalHalfThicknessM = probeState.estimatedHalfThicknessMetersState.value,
                 coreHeatingRateCPerS = probeState.coreHeatingRateCPerSState.value,
                 isRestingMode = probeState.isRestingModeState.value,
-                isDemoMode = isDemoMode
+                isDemoMode = isDemoMode,
+                alarmMuted = alarmMuted,
+                onToggleAlarmMute = onToggleAlarmMute,
+                onTestAlarmClick = onTestAlarmClick
             )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Manual Phase Override & New Cook Row (Prevents Lid-Open Lockout & Stale Safety Score)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (probeState.isRestingModeState.value) {
+                    OutlinedButton(
+                        onClick = onStillCookingClick,
+                        border = BorderStroke(1.dp, Combustion_Yellow),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            backgroundColor = Combustion_Yellow.copy(alpha = 0.14f),
+                            contentColor = Combustion_Yellow
+                        ),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                            .testTag("override_still_cooking_button")
+                    ) {
+                        Text("Still Cooking", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onPulledClick,
+                        border = BorderStroke(1.dp, Color(0xFF454D57)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            backgroundColor = Color.Transparent,
+                            contentColor = Color(0xFFD5DCE2)
+                        ),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                            .testTag("override_pulled_button")
+                    ) {
+                        Text("I Pulled It", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onNewCookClick,
+                    border = BorderStroke(1.dp, Color(0xFF454D57)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        backgroundColor = Color.Transparent,
+                        contentColor = Color(0xFFB0B8C1)
+                    ),
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .testTag("new_cook_button")
+                ) {
+                    Text(if (isDemoMode) "Restart Demo" else "New Cook", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
 
@@ -216,9 +320,9 @@ fun CookingDashboard(
             ) {
                 Column {
                     Text(
-                        text = "TARGET DONENESS",
+                        text = if (probeState.hasUserTargetSet.value) "TARGET DONENESS" else "DEFAULT TARGET (TAP TO SET)",
                         style = MaterialTheme.typography.overline,
-                        color = Color(0xFFB0B8C1)
+                        color = if (probeState.hasUserTargetSet.value) Color(0xFFB0B8C1) else Combustion_Yellow
                     )
                     Text(
                         text = "${displayTargetTemp}°",
@@ -264,9 +368,14 @@ fun CookingDashboard(
             Spacer(modifier = Modifier.height(16.dp))
 
             Text(
-                text = "Protein / Fat Class:",
+                text = "Food Safety Profile (FSIS Pasteurization):",
                 style = MaterialTheme.typography.body2,
                 color = Color.Gray
+            )
+            Text(
+                text = "Carryover prediction is cut-agnostic; this sets USDA safety tables.",
+                fontSize = 10.sp,
+                color = Color(0xFF808B96)
             )
             Spacer(modifier = Modifier.height(8.dp))
 
@@ -430,7 +539,6 @@ private fun PullStatusBanner(
     targetTempC: Double,
     displayTargetTemp: Int,
     zoneDisplay: String,
-    suggestedPullCenterDisplay: Double?,
     meatType: MeatMaterials,
     restingEnvironment: RestingEnvironment,
     surfaceMoisturePhi: Double,
@@ -439,7 +547,10 @@ private fun PullStatusBanner(
     orthogonalHalfThicknessM: Double,
     coreHeatingRateCPerS: Double,
     isRestingMode: Boolean,
-    isDemoMode: Boolean
+    isDemoMode: Boolean,
+    alarmMuted: Boolean,
+    onToggleAlarmMute: () -> Unit,
+    onTestAlarmClick: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -450,8 +561,6 @@ private fun PullStatusBanner(
     val predictedPeakC = probeState.rawPredictedRestingPeakC.value
 
     var secondsToPull by remember { mutableStateOf<Long?>(null) }
-    // Default muted in fast-forward Demo Mode; user can tap bell to unmute/test chime anytime
-    var alarmMuted by remember(displayTargetTemp, isDemoMode) { mutableStateOf(isDemoMode) }
 
     LaunchedEffect(
         currentCoreTempC,
@@ -503,18 +612,14 @@ private fun PullStatusBanner(
         }
     }
 
-    val currentDisplayTemp = probeState.toDisplayTemperature(currentCoreTempC)
+    // Strictly Celsius-invariant pull zone & approaching thresholds (0.28°C ≈ 0.5°F, 1.67°C ≈ 3.0°F)
     val isInPullZone = !isRestingMode &&
         currentCoreTempC > 25.0 &&
-        (
-            secondsToPull == 0L ||
-                (predictedPeakC >= targetTempC - 0.15) ||
-                (suggestedPullCenterDisplay != null && currentDisplayTemp >= suggestedPullCenterDisplay - 0.5)
-            )
+        (secondsToPull == 0L || probeState.isInPullZoneState.value)
 
     val isApproachingPull = !isRestingMode && !isInPullZone && (
         (secondsToPull != null && secondsToPull in 1L..180L) ||
-            (suggestedPullCenterDisplay != null && currentDisplayTemp >= suggestedPullCenterDisplay - 3.0)
+            probeState.isApproachingPullState.value
         )
 
     LaunchedEffect(isInPullZone, alarmMuted) {
@@ -524,7 +629,6 @@ private fun PullStatusBanner(
                 delay(5_000L)
             }
         } else if (!isInPullZone) {
-            if (!isDemoMode) alarmMuted = false
             PullAlarmManager.resetCooldown()
         }
     }
@@ -568,12 +672,16 @@ private fun PullStatusBanner(
     val subText: String
     when {
         isRestingMode -> {
-            headlineText = if (solverLabel == "POST-PEAK" || solverLabel == "APOGEE PEAKED") {
-                "REST COMPLETE"
-            } else {
-                "RESTING — TRACKING PEAK"
+            headlineText = when {
+                solverLabel == "POST-PEAK" || solverLabel == "APOGEE PEAKED" -> "REST COMPLETE"
+                probeState.isLidOpenPausedState.value -> "TEMP DROP — LID OPEN OR PULLED?"
+                else -> "RESTING — TRACKING PEAK"
             }
-            subText = "Target ${displayTargetTemp}° • Projected Peak ${probeState.predictedRestingPeakTemp.value}°"
+            subText = if (probeState.isLidOpenPausedState.value) {
+                "Tap 'Still Cooking' below if you only opened the lid • Peak ${probeState.predictedRestingPeakTemp.value}°"
+            } else {
+                "Target ${displayTargetTemp}° • Projected Peak ${probeState.predictedRestingPeakTemp.value}°"
+            }
         }
         isInPullZone -> {
             headlineText = "PULL NOW!"
@@ -640,24 +748,27 @@ private fun PullStatusBanner(
                 )
             }
 
-            IconButton(
-                onClick = {
-                    if (isInPullZone || isDemoMode) {
-                        alarmMuted = !alarmMuted
-                        if (!alarmMuted) {
-                            PullAlarmManager.triggerPullChime(context, scope, force = true)
-                        }
-                    } else {
-                        PullAlarmManager.triggerPullChime(context, scope, force = true)
-                    }
-                },
-                modifier = Modifier.size(40.dp)
-            ) {
-                Icon(
-                    imageVector = if (alarmMuted) Icons.Filled.NotificationsOff else Icons.Filled.NotificationsActive,
-                    contentDescription = if (alarmMuted) "Unmute Pull Alarm" else "Test or Mute Pull Alarm",
-                    tint = headlineColor
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = onToggleAlarmMute,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = if (alarmMuted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                        contentDescription = if (alarmMuted) "Unmute Pull Alarm" else "Mute Pull Alarm",
+                        tint = headlineColor
+                    )
+                }
+                IconButton(
+                    onClick = onTestAlarmClick,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.NotificationsActive,
+                        contentDescription = "Test Pull Chime",
+                        tint = headlineColor.copy(alpha = 0.85f)
+                    )
+                }
             }
         }
     }
@@ -666,12 +777,19 @@ private fun PullStatusBanner(
 @Composable
 private fun CleanSummaryRow(probeState: ProbeState) {
     val selectedMeat = probeState.selectedMeatType.value
-    val targetLog10 = selectedMeat.targetSalmonellaLog10.coerceAtLeast(0.1)
+    val safetyCat = ThermalDoseIntegrator.safetyCategoryFor(selectedMeat)
+    val targetLog10 = safetyCat.targetLog10
     val liveLog10 = probeState.livePasteurizationLog10.value
     val restLog10 = probeState.projectedRestPasteurizationLog10.value
 
     val livePct = ((liveLog10 / targetLog10) * 100.0).roundToInt().coerceIn(0, 100)
     val restPct = ((restLog10 / targetLog10) * 100.0).roundToInt().coerceIn(0, 100)
+    val holdSec = ThermalDoseIntegrator.remainingHoldSecondsAtTemp(
+        tempC = probeState.rawCoreTemperatureC.value,
+        currentLog10 = liveLog10,
+        meatType = selectedMeat,
+        slowComeUpAdapted = probeState.slowComeUpPenaltyActive.value
+    )
 
     val safetyPctColor = when {
         livePct >= 100 -> Color(0xFF00C853)
@@ -679,10 +797,10 @@ private fun CleanSummaryRow(probeState: ProbeState) {
         else -> Color.White
     }
     val safetySubLabel = when {
-        livePct >= 100 -> "Safe to eat"
+        livePct >= 100 -> "Pasteurized (FSIS)"
+        holdSec != null && holdSec > 0.0 -> "Hold ${FsisPasteurization.formatHoldDuration(holdSec)} at temp"
         restPct >= 100 -> "100% after rest"
-        restPct > livePct -> "${restPct}% after rest"
-        else -> "Cooking"
+        else -> "Below ${safetyCat.minTempF}°F kill zone"
     }
 
     val solverMode = probeState.solverModeLabel.value

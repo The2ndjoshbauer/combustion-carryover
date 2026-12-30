@@ -8,13 +8,14 @@ import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
  * Utility for generating version-tagged CSV export filenames so every archived cook log
  * traces back to the exact prediction engine build.
  *
- * Example: ProbeData_10016A88_v2.5.1-apogee_20261221184241.csv
+ * Example: ProbeData_10016A88_v2.6.1-apogee_20261229143000.csv
  */
 object CsvExportNaming {
     private val UNSAFE_CHARS = Regex("[^A-Za-z0-9._-]+")
@@ -54,16 +55,200 @@ object CsvExportNaming {
 }
 
 /**
- * Apogee v2.5.1 — Self-contained, library-free, strictly causal 3-Layer Carryover Prediction Engine
+ * Published USDA FSIS Appendix A (2021) & FDA Food Code Pasteurization Tables.
+ * Uses exact log-linear interpolation of official hold-time tables rather than a single
+ * D/z exponential approximation so poultry and beef lethality never fire prematurely.
+ */
+object FsisPasteurization {
+
+    enum class SafetyCategory(val targetLog10: Double, val minTempF: Int) {
+        POULTRY(7.0, 136),   // USDA FSIS Appendix A Table 3 (Chicken 5% fat, 7.0-log10 Salmonella)
+        BEEF_PORK(6.5, 130), // USDA FSIS Appendix A Table 2 (Beef/Pork, 6.5-log10 Salmonella)
+        FISH(6.0, 131);      // Conservative FDA/Baldwin 6.0-log10 Listeria monocytogenes
+
+        companion object {
+            fun fromMeatName(name: String): SafetyCategory {
+                val u = name.uppercase()
+                return when {
+                    u.contains("POULTRY") || u.contains("CHICKEN") || u.contains("TURKEY") -> POULTRY
+                    u.contains("FISH") || u.contains("SALMON") || u.contains("SEAFOOD") -> FISH
+                    else -> BEEF_PORK
+                }
+            }
+        }
+    }
+
+    private fun fToC(f: Double): Double = (f - 32.0) * 5.0 / 9.0
+
+    // Published USDA FSIS Appendix A Table 3 (Chicken, 5% fat, 7.0-log10 Salmonella)
+    // Pairs of (tempC, requiredHoldSeconds)
+    private val POULTRY_7LOG: Array<Pair<Double, Double>> = arrayOf(
+        fToC(136.0) to 4104.0,  // 68.4 min
+        fToC(137.0) to 3258.0,  // 54.3 min
+        fToC(138.0) to 2604.0,  // 43.4 min
+        fToC(139.0) to 2070.0,  // 34.5 min
+        fToC(140.0) to 1650.0,  // 27.5 min
+        fToC(141.0) to 1314.0,  // 21.9 min
+        fToC(142.0) to 1044.0,  // 17.4 min
+        fToC(143.0) to 834.0,   // 13.9 min
+        fToC(144.0) to 666.0,   // 11.1 min
+        fToC(145.0) to 552.0,   // 9.2 min
+        fToC(146.0) to 444.0,   // 7.4 min
+        fToC(147.0) to 354.0,   // 5.9 min
+        fToC(148.0) to 282.0,   // 4.7 min
+        fToC(149.0) to 216.0,   // 3.6 min
+        fToC(150.0) to 168.0,   // 2.8 min
+        fToC(151.0) to 126.0,   // 2.1 min
+        fToC(152.0) to 96.0,    // 1.6 min
+        fToC(153.0) to 72.0,    // 1.2 min
+        fToC(154.0) to 56.0,    // 56 s
+        fToC(155.0) to 49.0,    // 49 s
+        fToC(156.0) to 39.0,    // 39 s
+        fToC(157.0) to 31.0,    // 31 s
+        fToC(158.0) to 25.0,    // 25 s
+        fToC(159.0) to 19.0,    // 19 s
+        fToC(160.0) to 14.8,    // 14.8 s
+        fToC(161.0) to 11.7,    // 11.7 s
+        fToC(162.0) to 9.2,     // 9.2 s (conservative consumer buffer below 165°F)
+        fToC(165.0) to 0.5      // Instant kill at 165°F
+    )
+
+    // Published USDA FSIS Appendix A Table 2 (Cooked Beef / Pork / Lamb, 6.5-log10 Salmonella)
+    private val BEEF_PORK_6_5LOG: Array<Pair<Double, Double>> = arrayOf(
+        fToC(130.0) to 6720.0,  // 112 min
+        fToC(131.0) to 5340.0,  // 89 min
+        fToC(132.0) to 4260.0,  // 71 min
+        fToC(133.0) to 3360.0,  // 56 min
+        fToC(134.0) to 2700.0,  // 45 min
+        fToC(135.0) to 2160.0,  // 36 min
+        fToC(136.0) to 1680.0,  // 28 min
+        fToC(137.0) to 1380.0,  // 23 min
+        fToC(138.0) to 1080.0,  // 18 min
+        fToC(139.0) to 900.0,   // 15 min
+        fToC(140.0) to 720.0,   // 12 min
+        fToC(141.0) to 540.0,   // 9 min
+        fToC(142.0) to 480.0,   // 8 min
+        fToC(143.0) to 360.0,   // 6 min
+        fToC(144.0) to 300.0,   // 5 min
+        fToC(145.0) to 240.0,   // 4 min
+        fToC(146.0) to 169.0,   // 169 s
+        fToC(147.0) to 134.0,   // 134 s
+        fToC(148.0) to 107.0,   // 107 s
+        fToC(149.0) to 85.0,    // 85 s
+        fToC(150.0) to 67.0,    // 67 s
+        fToC(151.0) to 54.0,    // 54 s
+        fToC(152.0) to 43.0,    // 43 s
+        fToC(153.0) to 34.0,    // 34 s
+        fToC(154.0) to 27.0,    // 27 s
+        fToC(155.0) to 22.0,    // 22 s
+        fToC(156.0) to 17.0,    // 17 s
+        fToC(157.0) to 14.0,    // 14 s
+        fToC(158.0) to 0.5      // Instant kill at 158°F
+    )
+
+    // Conservative 6.0-log10 Listeria monocytogenes table for Fish / Seafood
+    private val FISH_6LOG: Array<Pair<Double, Double>> = arrayOf(
+        fToC(131.0) to 10500.0, // 175 min
+        fToC(135.0) to 4200.0,  // 70 min
+        fToC(140.0) to 1320.0,  // 22 min
+        fToC(145.0) to 420.0,   // 7 min
+        fToC(150.0) to 132.0,   // 2.2 min
+        fToC(155.0) to 42.0,    // 42 s
+        fToC(160.0) to 13.0,    // 13 s
+        fToC(165.0) to 0.5      // Instant kill
+    )
+
+    private fun tableFor(category: SafetyCategory): Array<Pair<Double, Double>> = when (category) {
+        SafetyCategory.POULTRY -> POULTRY_7LOG
+        SafetyCategory.BEEF_PORK -> BEEF_PORK_6_5LOG
+        SafetyCategory.FISH -> FISH_6LOG
+    }
+
+    /**
+     * Returns required full-pasteurization hold time in seconds at [tempC], or null if below
+     * the FSIS minimum validated lethality temperature.
+     */
+    fun requiredHoldSeconds(
+        tempC: Double,
+        category: SafetyCategory,
+        slowComeUpAdapted: Boolean = false
+    ): Double? {
+        val table = tableFor(category)
+        val minT = table.first().first
+        // 0.01°C tolerance handles exact °F -> °C conversion rounding (e.g., 136°F)
+        if (tempC < minT - 0.01) return null
+        val mult = if (slowComeUpAdapted) 1.8 else 1.0
+        if (tempC <= minT) return table.first().second * mult
+        if (tempC >= table.last().first) return table.last().second * mult
+
+        for (i in 0 until table.size - 1) {
+            val (t0, s0) = table[i]
+            val (t1, s1) = table[i + 1]
+            if (tempC in t0..t1) {
+                val frac = (tempC - t0) / (t1 - t0)
+                val interp = exp(ln(s0) + frac * (ln(s1) - ln(s0)))
+                return interp * mult
+            }
+        }
+        return null
+    }
+
+    /**
+     * Instantaneous log10 pathogen reduction rate per second at [tempC].
+     */
+    fun log10RatePerSecond(
+        tempC: Double,
+        category: SafetyCategory,
+        slowComeUpAdapted: Boolean = false
+    ): Double {
+        val holdSec = requiredHoldSeconds(tempC, category, slowComeUpAdapted) ?: return 0.0
+        return category.targetLog10 / holdSec
+    }
+
+    /**
+     * Remaining hold time in seconds at [tempC] to finish pasteurization from [currentLog10].
+     * Returns 0.0 if already pasteurized, or null if [tempC] is below the minimum FSIS temperature.
+     */
+    fun remainingHoldSeconds(
+        tempC: Double,
+        currentLog10: Double,
+        category: SafetyCategory,
+        slowComeUpAdapted: Boolean = false
+    ): Double? {
+        val remainingLog = (category.targetLog10 - currentLog10).coerceAtLeast(0.0)
+        if (remainingLog <= 1e-4) return 0.0
+        val rate = log10RatePerSecond(tempC, category, slowComeUpAdapted)
+        if (rate <= 0.0) return null
+        return remainingLog / rate
+    }
+
+    fun formatHoldDuration(seconds: Double): String {
+        val total = seconds.roundToInt().coerceAtLeast(0)
+        return when {
+            total <= 1 -> "< 2s"
+            total < 60 -> "${total}s"
+            total < 3600 -> String.format(java.util.Locale.US, "%d:%02d", total / 60, total % 60)
+            else -> {
+                val h = total / 3600
+                val m = (total % 3600) / 60
+                "${h}h ${m}m"
+            }
+        }
+    }
+}
+
+/**
+ * Apogee v2.6.1 — Self-contained, library-free, strictly causal 3-Layer Carryover Prediction Engine
  * validated across 13 Combustion CPT cook logs (steaks, roasts, reverse sears, and 9 lb standing rib roast)
  * with zero protein labels.
  *
  * Units: All temperatures in Celsius (°C), timestamps in seconds (Double).
  * Dimensionless physics scaling constants (C_TPK, K_SHAPE) are unit-invariant.
  *
- * Layer 1: Causal Phase State Machine (IDLE -> COOKING -> RESTING -> PEAKED, plus rev-sear S2)
+ * Layer 1: Causal Phase State Machine with slow-recovery lid-open handling, sous vide low-temp support,
+ *          cross-cook theta expiration, and explicit user overrides (forceStillCooking / forcePulled)
  * Layer 2: Wet-Bulb-Capped Integral-Linear Wavefront Dead-Time Estimator with diffusive tau floor
- *          for mid-cook insertions and high-thermal-mass roasts (< 0.5 ms on Android)
+ *          and gentle late-cook ramping-heat velocity damping (< 0.5 ms on Android)
  * Layer 3: Live Post-Pull MAP Damped-Wave Peak Tracker with adaptive horizon & prior relaxation
  */
 class ApogeeEngine(
@@ -114,12 +299,13 @@ class ApogeeEngine(
         val coreRateCPerMin: Double,
         val fitRmseC: Double,
         val isInheritedReverseSear: Boolean,
-        val isMidCookInsertion: Boolean = false
+        val isMidCookInsertion: Boolean = false,
+        val isLidOpenPaused: Boolean = false
     ) {
         fun suggestedPullTempC(targetPeakC: Double): Double =
             targetPeakC - predictedCarryoverC
 
-        fun isInPullZone(targetPeakC: Double, toleranceC: Double = 0.25): Boolean =
+        fun isInPullZone(targetPeakC: Double, toleranceC: Double = 0.28): Boolean =
             phase == CookPhase.COOKING && predictedPeakCoreC >= (targetPeakC - toleranceC)
     }
 
@@ -132,23 +318,29 @@ class ApogeeEngine(
     companion object {
         // Empirical physics scaling constants (dimensionless, unit-invariant across °C and °F)
         const val C_TPK = 2.19           // t_peak (min) ≈ 2.19 * presetMult * theta_wb (min)
-        const val K_SHAPE = 0.55         // DeltaT ≈ 0.55 * v_60 * t_peak
+        const val K_SHAPE = 0.55         // DeltaT ≈ 0.55 * v_eff * t_peak
 
         // Physical temperature thresholds in Celsius (converted from validated °F constants)
         private const val WET_BULB_CAP_C = 107.22     // 225.0°F evaporative boundary cap
         private const val ROOM_REF_C = 23.89          // 75.0°F ambient cooling reference
-        private const val COOK_START_AMB_C = 57.22    // 135.0°F minimum active cooking ambient
-        private const val COOK_START_DELTA_C = 12.22  // 22.0°F ambient-above-core margin
+        private const val COOK_START_AMB_C = 57.22    // 135.0°F standard oven/grill start ambient
+        private const val COOK_START_DELTA_C = 12.22  // 22.0°F standard ambient-above-core margin
+        private const val LOW_TEMP_AMB_C = 48.89      // 120.0°F sous vide / ultra-low bath start ambient
+        private const val LOW_TEMP_DELTA_C = 5.56     // 10.0°F sous vide ambient-above-core margin
         private const val MID_COOK_GRADIENT_C = 8.33  // 15.0°F Surf-Core gradient already present at cook entry
-        private const val REENTRY_AMB_C = 65.56       // 150.0°F reverse-sear S2 re-entry ambient
-        private const val REENTRY_DELTA_C = 16.67     // 30.0°F re-entry ambient-above-core margin
+        private const val REENTRY_AMB_C = 65.56       // 150.0°F reverse-sear S2 / lid-close re-entry ambient
+        private const val REENTRY_DELTA_C = 16.67     // 30.0°F fast re-entry ambient-above-core margin
+        private const val SLOW_RECOVERY_SURF_DELTA_C = 15.0 // 27.0°F ambient above surface during slow oven recovery
         private const val REMOVAL_DROP_C = 5.56       // 10.0°F core drop in 15s = probe pulled from meat
         private const val REMOVAL_MAX_CORE_C = 51.67  // 125.0°F max core after removal drop
+        private const val IDLE_EXPIRE_THETA_SEC = 600.0 // Clear persistedThetaMin after 10 min IDLE between cooks
+        private const val COLD_MEAT_RESET_C = 26.67   // 80.0°F fresh cold meat in IDLE clears previous cook theta
 
         // Large-roast wavefront & reverse-sear bounds
-        private const val MAX_WAVEFRONT_LAG_SEC = 2100.0   // 35 min max dead-time search (supports 9+ lb bone-in roasts)
-        private const val MAX_THETA_FLOOR_MIN = 28.0       // Ceiling on diffusive tau-based dead-time floor
-        private const val DIFFUSIVE_THETA_PER_TAU = 0.085  // Dimensionless theta/tau floor when wavefront lag is masked
+        private const val MAX_WAVEFRONT_LAG_SEC = 2100.0    // 35 min max dead-time search
+        private const val MAX_THETA_FLOOR_MIN = 28.0        // Ceiling on diffusive tau-based dead-time floor
+        private const val DIFFUSIVE_THETA_PER_TAU = 0.085   // Dimensionless theta/tau floor when wavefront lag is masked
+        private const val FOURIER_MAX_THETA_PER_TAU = 0.135 // Carslaw-Jaeger 1D slab upper bound (blocks cold-pan/bed lag inflation)
         private const val REV_SEAR_INHERIT_WINDOW_MIN = 8.0 // Keep Stage-1 theta through 6–8 min 500°F roast sears
 
         // MAP rest-tracker hyperparameters (in °C)
@@ -178,8 +370,16 @@ class ApogeeEngine(
     var isMidCookInsertion: Boolean = false
         private set
 
+    var lastEventWasLidRecovery: Boolean = false
+        private set
+
     private var hotStreak: Int = 0
     private var dropStreak: Int = 0
+    private var idleSinceSec: Double? = null
+
+    // Manual override suppression windows (simulated/probe elapsed seconds)
+    private var suppressPullUntilSec: Double = Double.NEGATIVE_INFINITY
+    private var suppressReentryUntilSec: Double = Double.NEGATIVE_INFINITY
 
     // Persisted cut thermal dead time (minutes) across Stage-1 -> Stage-2 reverse sears
     private var persistedThetaMin: Double? = null
@@ -202,8 +402,12 @@ class ApogeeEngine(
         pullIdx = -1
         lastPrePullPrior = null
         isMidCookInsertion = false
+        lastEventWasLidRecovery = false
         hotStreak = 0
         dropStreak = 0
+        idleSinceSec = null
+        suppressPullUntilSec = Double.NEGATIVE_INFINITY
+        suppressReentryUntilSec = Double.NEGATIVE_INFINITY
         persistedThetaMin = null
         lastFitIdx = -100
         cachedThetaMin = 1.0
@@ -214,6 +418,48 @@ class ApogeeEngine(
     fun sampleCount(): Int = buffer.size
 
     fun sampleAt(index: Int): TelemetrySample = buffer[index]
+
+    /**
+     * Manual override: user confirms the meat is still in the cooker (e.g., after a long lid open
+     * or basting). Restores COOKING without wiping cookStartIdx or persistedThetaMin and
+     * suppresses automatic pull detection for [suppressPullSeconds].
+     */
+    fun forceStillCooking(suppressPullSeconds: Double = 90.0): CarryoverPrediction? {
+        if (buffer.isEmpty()) return null
+        val i = buffer.lastIndex
+        val cur = buffer[i]
+        phase = CookPhase.COOKING
+        dropStreak = 0
+        hotStreak = 0
+        lastEventWasLidRecovery = true
+        suppressPullUntilSec = cur.timestampSec + suppressPullSeconds
+        suppressReentryUntilSec = Double.NEGATIVE_INFINITY
+        return evaluatePrePull(i, forceRefit = true)
+    }
+
+    /**
+     * Manual override: user confirms they pulled the meat out (e.g., into a warm resting spot
+     * where ambient didn't drop fast enough). Locks pre-pull prior and enters RESTING immediately.
+     */
+    fun forcePulled(suppressReentrySeconds: Double = 60.0): CarryoverPrediction? {
+        if (buffer.isEmpty()) return null
+        val i = buffer.lastIndex
+        val cur = buffer[i]
+        pullIdx = i
+        val prior = evaluatePrePull(pullIdx, forceRefit = true)
+        lastPrePullPrior = prior
+        val cookMin = (cur.timestampSec - buffer[cookStartIdx].timestampSec) / 60.0
+        restPriorTimeMin = max(1.0, prior.estimatedTimeToPeakMin)
+        restPriorDeltaC = max(0.25, prior.predictedCarryoverC)
+        restPriorSigmaC = if (cookMin < 5.0 && persistedThetaMin == null) SIGMA_A_WEAK_C else SIGMA_A_STD_C
+        phase = CookPhase.RESTING
+        hotStreak = 0
+        dropStreak = 0
+        lastEventWasLidRecovery = false
+        suppressReentryUntilSec = cur.timestampSec + suppressReentrySeconds
+        suppressPullUntilSec = Double.NEGATIVE_INFINITY
+        return evaluatePostPull(i)
+    }
 
     /**
      * Feed a new 5-second BLE (or simulated replay) telemetry sample and receive the updated prediction.
@@ -231,7 +477,8 @@ class ApogeeEngine(
                 coreRateCPerMin = 0.0,
                 fitRmseC = 0.0,
                 isInheritedReverseSear = false,
-                isMidCookInsertion = isMidCookInsertion
+                isMidCookInsertion = isMidCookInsertion,
+                isLidOpenPaused = false
             )
         }
 
@@ -248,7 +495,8 @@ class ApogeeEngine(
                 coreRateCPerMin = 0.0,
                 fitRmseC = 0.0,
                 isInheritedReverseSear = false,
-                isMidCookInsertion = isMidCookInsertion
+                isMidCookInsertion = isMidCookInsertion,
+                isLidOpenPaused = false
             )
 
             CookPhase.COOKING -> evaluatePrePull(i, forceRefit = false)
@@ -270,6 +518,7 @@ class ApogeeEngine(
             cur.coreTempC < REMOVAL_MAX_CORE_C
         ) {
             phase = CookPhase.IDLE
+            idleSinceSec = cur.timestampSec
             hotStreak = 0
             dropStreak = 0
             lastFitIdx = -100
@@ -278,14 +527,32 @@ class ApogeeEngine(
 
         when (phase) {
             CookPhase.IDLE -> {
-                if (cur.ambientTempC >= COOK_START_AMB_C &&
-                    (cur.ambientTempC - cur.coreTempC) >= COOK_START_DELTA_C
-                ) {
+                // Prevent a previous cook's thermal lag from leaking into a brand-new cook
+                if (persistedThetaMin != null) {
+                    if (idleSinceSec == null) idleSinceSec = cur.timestampSec
+                    val idleElapsed = cur.timestampSec - idleSinceSec!!
+                    if (idleElapsed >= IDLE_EXPIRE_THETA_SEC ||
+                        (cur.coreTempC < COLD_MEAT_RESET_C && idleElapsed >= 30.0)
+                    ) {
+                        persistedThetaMin = null
+                    }
+                }
+
+                val standardHot = cur.ambientTempC >= COOK_START_AMB_C &&
+                    (cur.ambientTempC - cur.coreTempC) >= COOK_START_DELTA_C &&
+                    (cur.ambientTempC - prev3.ambientTempC) >= -0.5
+                val lowTempSousVide = cur.ambientTempC >= LOW_TEMP_AMB_C &&
+                    (cur.ambientTempC - cur.coreTempC) >= LOW_TEMP_DELTA_C &&
+                    (cur.ambientTempC - prev3.ambientTempC) >= -0.3 &&
+                    (cur.coreTempC - prev3.coreTempC) >= -0.2
+
+                if (standardHot || lowTempSousVide) {
                     hotStreak++
                 } else {
                     hotStreak = 0
                 }
-                if (hotStreak >= 4) {
+                val requiredStartStreak = if (standardHot) 4 else 6
+                if (hotStreak >= requiredStartStreak) {
                     val k0 = max(0, i - 12)
                     var bestK = i - 3
                     for (k in (i - 3) downTo k0) {
@@ -303,12 +570,19 @@ class ApogeeEngine(
                     isMidCookInsertion = (persistedThetaMin == null &&
                         (cur.surfaceTempC - cur.coreTempC) >= MID_COOK_GRADIENT_C)
                     phase = CookPhase.COOKING
+                    idleSinceSec = null
+                    lastEventWasLidRecovery = false
                     dropStreak = 0
                     lastFitIdx = -100
                 }
             }
 
             CookPhase.COOKING -> {
+                if (cur.timestampSec < suppressPullUntilSec) {
+                    dropStreak = 0
+                    return
+                }
+
                 val elapsedCookSec = cur.timestampSec - buffer[cookStartIdx].timestampSec
                 val dTa5 = cur.ambientTempC - buffer[i - 1].ambientTempC
                 val dTa35 = cur.ambientTempC - buffer[i - 7].ambientTempC
@@ -339,32 +613,51 @@ class ApogeeEngine(
                     restPriorDeltaC = max(0.25, prior.predictedCarryoverC)
                     restPriorSigmaC = if (cookMin < 5.0 && persistedThetaMin == null) SIGMA_A_WEAK_C else SIGMA_A_STD_C
                     phase = CookPhase.RESTING
+                    lastEventWasLidRecovery = false
                     hotStreak = 0
                     dropStreak = 0
                 }
             }
 
             CookPhase.RESTING, CookPhase.PEAKED -> {
+                if (cur.timestampSec < suppressReentryUntilSec) {
+                    hotStreak = 0
+                    return
+                }
+
                 val dTa30 = cur.ambientTempC - buffer[i - 6].ambientTempC
-                if (cur.ambientTempC >= REENTRY_AMB_C &&
+                val dTa60 = cur.ambientTempC - buffer[max(0, i - 12)].ambientTempC
+
+                // Fast re-entry (reverse-sear blast / hot oven return) OR gentle slow cooker recovery after lid open
+                val fastReentry = cur.ambientTempC >= REENTRY_AMB_C &&
                     (cur.ambientTempC - cur.coreTempC) >= REENTRY_DELTA_C &&
                     dTa30 >= 6.67
-                ) {
+                val slowLidRecovery = cur.ambientTempC >= REENTRY_AMB_C &&
+                    (cur.ambientTempC - cur.surfaceTempC) >= SLOW_RECOVERY_SURF_DELTA_C &&
+                    dTa60 >= 2.5 &&
+                    cur.ambientTempC >= buffer[i - 1].ambientTempC - 0.5
+
+                if (fastReentry || slowLidRecovery) {
                     hotStreak++
                 } else {
                     hotStreak = 0
                 }
-                if (hotStreak >= 3) {
-                    val gapSec = buffer[i - 3].timestampSec - buffer[pullIdx].timestampSec
+
+                val reqReentryStreak = if (fastReentry) 3 else 4
+                if (hotStreak >= reqReentryStreak) {
+                    val gapSec = buffer[max(0, i - reqReentryStreak)].timestampSec - buffer[pullIdx].timestampSec
                     var minAmb = Double.POSITIVE_INFINITY
                     for (k in max(0, i - 48) until i) {
                         minAmb = min(minAmb, buffer[k].ambientTempC)
                     }
-                    if (gapSec < 240.0 && minAmb > 57.22) {
+                    // Lid-open recovery: ambient recovered within 5 min while staying above 120°F
+                    if (gapSec < 300.0 && minAmb > LOW_TEMP_AMB_C) {
                         phase = CookPhase.COOKING
+                        lastEventWasLidRecovery = true
                     } else {
                         cookStartIdx = max(0, i - 6)
                         isMidCookInsertion = false
+                        lastEventWasLidRecovery = false
                         phase = CookPhase.COOKING
                         lastFitIdx = -100
                     }
@@ -382,10 +675,10 @@ class ApogeeEngine(
         val startIdx = cookStartIdx
         val cur = buffer[endIdx]
         val v60 = trailingSlopeCPerMin(endIdx, 60.0).coerceAtLeast(0.0)
+        val v180 = trailingSlopeCPerMin(endIdx, 180.0).coerceAtLeast(0.0)
         val cookMin = (cur.timestampSec - buffer[startIdx].timestampSec) / 60.0
         val cookSamples = endIdx - startIdx + 1
 
-        // Refit every 15s early in cook, scaling up to every 60s on multi-hour roasts (always refit on pull)
         val refitStride = max(3, min(12, cookSamples / 100))
         val shouldFit = forceRefit || (endIdx - lastFitIdx) >= refitStride || cookSamples < 18
         if (shouldFit) {
@@ -404,7 +697,7 @@ class ApogeeEngine(
         } else {
             val thetaRaw = cachedThetaMin
             val tauGateMin = if (isMidCookInsertion) 60.0 else 90.0
-            thetaUsedMin = if (
+            val thetaFloored = if (
                 cookMin >= 8.0 &&
                 cachedTauMin >= tauGateMin &&
                 cachedTauMin > 25.0 * max(0.5, thetaRaw)
@@ -412,6 +705,13 @@ class ApogeeEngine(
                 max(thetaRaw, min(MAX_THETA_FLOOR_MIN, DIFFUSIVE_THETA_PER_TAU * cachedTauMin))
             } else {
                 thetaRaw
+            }
+            // Carslaw-Jaeger diffusive ceiling: solid meat cannot have theta/tau > ~0.135.
+            // Prevents cold ceramic dishes or wet vegetable beds from inflating apparent meat dead time.
+            thetaUsedMin = if (cookMin >= 8.0 && cachedTauMin >= 20.0) {
+                min(thetaFloored, FOURIER_MAX_THETA_PER_TAU * cachedTauMin)
+            } else {
+                thetaFloored
             }
             inherited = false
             if (cookMin >= 8.0 && cachedRmseC < 1.95) {
@@ -424,7 +724,15 @@ class ApogeeEngine(
         } else {
             max(1.0, C_TPK * restingPreset.timeToPeakMultiplier * thetaUsedMin)
         }
-        val predCarryC = max(0.0, K_SHAPE * v60 * estTpkMin)
+
+        // Gentle late-cook ramping-heat damping: if 1-min slope spikes >1.30x above 3-min slope,
+        // blend slightly toward 3-min bulk velocity so sudden oven ramps don't over-predict carryover
+        val vEff = if (cookMin >= 6.0 && v180 > 0.05 && v60 > 1.30 * v180) {
+            0.65 * v60 + 0.35 * v180
+        } else {
+            v60
+        }
+        val predCarryC = max(0.0, K_SHAPE * vEff * estTpkMin)
 
         return CarryoverPrediction(
             phase = CookPhase.COOKING,
@@ -432,10 +740,11 @@ class ApogeeEngine(
             predictedPeakCoreC = cur.coreTempC + predCarryC,
             estimatedTimeToPeakMin = estTpkMin,
             thetaDeadMin = thetaUsedMin,
-            coreRateCPerMin = v60,
+            coreRateCPerMin = vEff,
             fitRmseC = cachedRmseC,
             isInheritedReverseSear = inherited,
-            isMidCookInsertion = isMidCookInsertion
+            isMidCookInsertion = isMidCookInsertion,
+            isLidOpenPaused = false
         )
     }
 
@@ -443,7 +752,6 @@ class ApogeeEngine(
         val nFull = endIdx - startIdx + 1
         if (nFull < 12) return WavefrontFit(1.0, 30.0, 99.0)
 
-        // Exact full resolution up to 1,400 samples (~116 min); decimate only on ultra-long multi-hour roasts
         val stride = if (nFull <= 1400) 1 else max(1, nFull / 350)
         val idxList = ArrayList<Int>(if (stride == 1) nFull else (nFull / stride) + 2)
         var cursor = startIdx
@@ -554,8 +862,12 @@ class ApogeeEngine(
             }
         }
 
+        val elapsedRestMin = dtMin[m - 1]
+        // Flag potential lid-open dip when in RESTING for < 3 min while ambient is still warm (> 130°F / 54.4°C)
+        val likelyLidDip = elapsedRestMin < 3.0 && cur.ambientTempC > 54.44
+
         // Peak confirmed once >= 45s elapsed and core dropped >= 0.22°C (~0.4°F) below max
-        if (dtMin[m - 1] >= 0.75 && (obsMax - yObs[m - 1]) >= 0.22) {
+        if (elapsedRestMin >= 0.75 && (obsMax - yObs[m - 1]) >= 0.22) {
             phase = CookPhase.PEAKED
             return CarryoverPrediction(
                 phase = CookPhase.PEAKED,
@@ -566,19 +878,17 @@ class ApogeeEngine(
                 coreRateCPerMin = trailingSlopeCPerMin(endIdx, 30.0),
                 fitRmseC = 0.0,
                 isInheritedReverseSear = false,
-                isMidCookInsertion = isMidCookInsertion
+                isMidCookInsertion = isMidCookInsertion,
+                isLidOpenPaused = false
             )
         }
 
-        val elapsedRestMin = dtMin[m - 1]
         val tpMin = max(0.8, elapsedRestMin * 0.85)
-        // Standard 30m horizon for normal steaks/roasts; automatically expands for mega-roasts & long rests
         val priorHorizon = if (restPriorTimeMin > 22.0) restPriorTimeMin * 2.0 else 30.0
         val tpMax = max(30.0, max(priorHorizon, elapsedRestMin * 1.6))
         val gridCount = if (tpMax <= 30.01) 40 else 50
         val logRatio = ln(max(tpMax, tpMin * 1.01) / tpMin)
 
-        // Adaptive prior relaxation so Layer 3 never fights a live thermometer exceeding a low prior
         val effSigmaA = if (obsMax > 1.25 * restPriorDeltaC) SIGMA_A_WEAK_C else restPriorSigmaC
         val effSigmaLogTp = if (elapsedRestMin > 1.1 * restPriorTimeMin) SIGMA_LOG_TP_RELAXED else SIGMA_LOG_TP
 
@@ -629,7 +939,8 @@ class ApogeeEngine(
             coreRateCPerMin = trailingSlopeCPerMin(endIdx, 30.0),
             fitRmseC = 0.0,
             isInheritedReverseSear = false,
-            isMidCookInsertion = isMidCookInsertion
+            isMidCookInsertion = isMidCookInsertion,
+            isLidOpenPaused = likelyLidDip
         )
     }
 

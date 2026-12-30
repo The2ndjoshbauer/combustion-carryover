@@ -11,8 +11,8 @@ android {
         applicationId = "inc.combustion.example"
         minSdk = 24
         targetSdk = 36
-        versionCode = 2010
-        versionName = "2.5.1-apogee"
+        versionCode = 2012
+        versionName = "2.6.1-apogee"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

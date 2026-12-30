@@ -113,7 +113,7 @@ class CombustionService : LifecycleService() {
                 startForeground(
                     notificationId,
                     it,
-                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
                 )
             } else {
                 startForeground(notificationId, it)
