@@ -35,8 +35,18 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew assembleDebug --no-daemon
 
-      - name: Upload APK
+      - name: Read app version and rename APK
+        id: app_version
+        run: |
+          VERSION=$(grep -h -m1 -oE 'versionName[[:space:]]*=?[[:space:]]*"[^"]+"' app/build.gradle* | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION="${VERSION#v}"
+          VERSION="${VERSION:-debug}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          APK_FILE=$(find app/build/outputs/apk -name '*.apk' | head -n 1)
+          cp "$APK_FILE" "app/build/outputs/apk/CombustionCarryover-v${VERSION}.apk"
+
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: CombustionCarryover-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: CombustionCarryover-v${{ steps.app_version.outputs.version }}
+          path: app/build/outputs/apk/CombustionCarryover-v${{ steps.app_version.outputs.version }}.apk
